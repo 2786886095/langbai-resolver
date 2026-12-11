@@ -194,10 +194,10 @@ $VcRedistRoots = @(
 ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique
 $VcRuntimeDirectory = $VcRedistRoots |
     ForEach-Object {
-        Get-ChildItem -LiteralPath $_ -Filter "Microsoft.VC143.CRT" `
+        Get-ChildItem -LiteralPath $_ -Filter "Microsoft.VC14*.CRT" `
             -Directory -Recurse -ErrorAction SilentlyContinue
     } |
-    Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC143\.CRT$' } |
+    Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC14\d\.CRT$' } |
     Sort-Object FullName -Descending |
     Select-Object -First 1
 if (-not $VcRuntimeDirectory) {

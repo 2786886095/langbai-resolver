@@ -88,6 +88,15 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - name: Ensure unzip is available for flutter-action
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip -y --no-progress
+          }
+          if ($env:ChocolateyInstall) {
+            Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:ChocolateyInstall 'bin')
+          }
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: "3.44.0"
@@ -204,7 +213,7 @@ jobs:
   ios:
     name: Build the existing unsigned iOS package
     needs: quality
-    runs-on: macos-14
+    runs-on: macos-15
     defaults:
       run:
         working-directory: client
