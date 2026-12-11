@@ -175,7 +175,7 @@ void main() {
       await resolve(tester);
       expect(find.text('已识别的作品'), findsOneWidget);
       expect(find.text('该作品暂不支持保存'), findsOneWidget);
-      expect(find.text('打开原帖'), findsOneWidget);
+      expect(find.text('打开原帖'), findsNothing);
       expect(find.text('下载所选资源'), findsNothing);
       expect(find.textContaining('无法连接解析服务'), findsNothing);
     },

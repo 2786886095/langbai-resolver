@@ -17,7 +17,6 @@ import '../services/link_detector.dart';
 import '../services/local_media_service.dart';
 import '../services/service_credential_store.dart';
 import '../theme/langbai_theme.dart';
-import '../widgets/douyin_video_preview.dart';
 import 'douyin_login_page.dart';
 
 const _defaultApiUrl = String.fromEnvironment(
@@ -56,7 +55,6 @@ class _ParserPageState extends State<ParserPage> {
   late final Future<void> _douyinReady;
   late final Future<void> _bilibiliReady;
   MediaInfo? _media;
-  Uri? _resolvedSource;
   MediaOption? _selected;
   AssetKind _kind = AssetKind.video;
   DownloadJob? _job;
@@ -388,7 +386,6 @@ class _ParserPageState extends State<ParserPage> {
         setState(() {
           _media = media;
           _selected = null;
-          _resolvedSource = Uri.tryParse(url);
         });
         return;
       }
@@ -1206,16 +1203,17 @@ class _ParserPageState extends State<ParserPage> {
 
   Widget _buildMediaCard(BuildContext context, MediaInfo media) {
     final kinds = media.availableKinds;
-    final officialPlayer = douyinPlayerFor(media);
-    final videoPreview = officialPlayer == null
-        ? null
-        : DouyinVideoPreview(
-            key: ValueKey(officialPlayer),
-            url: officialPlayer,
-            openOriginal: () => _openSource(Uri.parse(media.sourceUrl)),
-          );
+    final source = Uri.tryParse(media.sourceUrl);
+    final isDouyinVideo =
+        media.platform.toLowerCase() == 'douyin' &&
+        source?.host == 'www.douyin.com' &&
+        RegExp(r'^/video/[0-9]+/?$').hasMatch(source!.path);
+    final coverOnly = media.options.isNotEmpty && media.options.every(_isCover);
+    final noVideoFile =
+        !media.hasVideo &&
+        media.previewImageUrls.isEmpty &&
+        (isDouyinVideo || coverOnly);
     if (kinds.isEmpty) {
-      final source = _resolvedSource;
       return LangbaiCard(
         child: Padding(
           padding: const EdgeInsets.all(22),
@@ -1224,26 +1222,13 @@ class _ParserPageState extends State<ParserPage> {
             children: [
               _MediaDetails(media: media),
               const SizedBox(height: 12),
+              if (noVideoFile) const _VideoUnavailable(),
               for (final message in media.warnings) Text(message),
               if (media.previewImageUrls.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 _ReadOnlyGallery(
                   key: ValueKey(media.mediaId),
                   urls: media.previewImageUrls,
-                ),
-              ],
-              if (videoPreview != null) ...[
-                const SizedBox(height: 12),
-                videoPreview,
-              ] else if (source != null &&
-                  (source.scheme == 'https' || source.scheme == 'http') &&
-                  source.host.isNotEmpty &&
-                  source.userInfo.isEmpty) ...[
-                const SizedBox(height: 12),
-                OutlinedButton.icon(
-                  onPressed: () => _openSource(source),
-                  icon: const Icon(Icons.open_in_new_rounded),
-                  label: const Text('打开原帖'),
                 ),
               ],
             ],
@@ -1262,6 +1247,9 @@ class _ParserPageState extends State<ParserPage> {
           children: [
             LayoutBuilder(
               builder: (context, constraints) {
+                if (_kind == AssetKind.video) {
+                  return _MediaDetails(media: media);
+                }
                 final narrow = constraints.maxWidth < 700;
                 final preview = _MediaPreview(
                   media: media,
@@ -1308,8 +1296,8 @@ class _ParserPageState extends State<ParserPage> {
               ),
             ],
             const SizedBox(height: 22),
-            if (videoPreview != null && _kind == AssetKind.video) ...[
-              videoPreview,
+            if (noVideoFile) ...[
+              _VideoUnavailable(coverOnly: coverOnly),
               const SizedBox(height: 14),
             ],
             if (kinds.length == 1)
@@ -1418,7 +1406,17 @@ class _ParserPageState extends State<ParserPage> {
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
                     : const Icon(Icons.download_rounded),
-                label: Text(_saving ? '正在准备文件…' : '下载所选资源'),
+                label: Text(
+                  _saving
+                      ? '正在准备文件…'
+                      : switch (_selected?.kind) {
+                          AssetKind.video => '保存视频到本地',
+                          AssetKind.audio => '保存音频到本地',
+                          AssetKind.image =>
+                            _isCover(_selected!) ? '保存封面到本地' : '保存图片到本地',
+                          null => '没有可保存的文件',
+                        },
+                ),
               ),
             ),
           ],
@@ -1426,18 +1424,24 @@ class _ParserPageState extends State<ParserPage> {
       ),
     );
   }
+}
 
-  Future<void> _openSource(Uri source) async {
-    try {
-      if (await launchUrl(source, mode: LaunchMode.externalApplication)) return;
-    } on Exception {
-      // Some platforms do not have an external browser configured.
-    }
-    if (!mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('无法打开原帖，可复制上方链接到浏览器打开。')));
-  }
+bool _isCover(MediaOption option) =>
+    option.kind == AssetKind.image && option.id.split(':').contains('cover');
+
+class _VideoUnavailable extends StatelessWidget {
+  const _VideoUnavailable({this.coverOnly = false});
+  final bool coverOnly;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Text('此视频无法保存到本地', style: Theme.of(context).textTheme.titleMedium),
+      Text(coverOnly ? '只找到了封面图片，没有可保存的视频文件。' : '原站未提供可保存的视频文件。'),
+      const Text('如果你有权保存这段视频，请向发布者索取原始文件，或粘贴已获授权的视频下载链接。'),
+    ],
+  );
 }
 
 class _PlatformChip extends StatelessWidget {

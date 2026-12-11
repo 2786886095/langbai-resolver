@@ -19,7 +19,8 @@
 namespace {
 
 constexpr wchar_t kApplicationMutex[] = L"langbaiResolverAppMutex";
-constexpr wchar_t kWindowTitle[] = L"langbai\u89E3\u6790";
+constexpr wchar_t kLegacyWindowTitle[] = L"langbai\u89E3\u6790";
+constexpr wchar_t kWindowTitle[] = L"langbai\u89e3\u6790 \u00b7 \u672c\u5730\u4fdd\u5b58";
 constexpr USHORT kBackendPort = 8787;
 
 std::wstring ExecutableDirectory() {
@@ -183,7 +184,13 @@ std::wstring GenerateInstanceToken() {
 
 void ActivateExistingWindow() {
   HWND existing = ::FindWindowW(nullptr, kWindowTitle);
-  if (!existing) return;
+  if (!existing) {
+    if (::FindWindowW(nullptr, kLegacyWindowTitle)) {
+      ::MessageBoxW(nullptr, L"\u65e7\u7248\u89e3\u6790\u5668\u6b63\u5728\u8fd0\u884c\u3002\u672c\u5730\u4fdd\u5b58\u7248\u5c1a\u672a\u6253\u5f00\u3002\u8bf7\u5148\u6b63\u5e38\u5173\u95ed\u65e7\u7248\u7a97\u53e3\uff0c\u518d\u91cd\u65b0\u542f\u52a8\u672c\u5730\u4fdd\u5b58\u7248\u3002\u4e0d\u7528\u9000\u51fa\u6296\u97f3\u8d26\u53f7\u3002",
+                    kWindowTitle, MB_OK | MB_ICONINFORMATION);
+    }
+    return;
+  }
   if (::IsIconic(existing)) ::ShowWindow(existing, SW_RESTORE);
   ::SetForegroundWindow(existing);
 }
