@@ -301,7 +301,7 @@ jobs:
           python scripts/create_update_manifest.py
           --version "$RELEASE_VERSION"
           --repository "$GITHUB_REPOSITORY"
-          --notes "修复抖音匿名解析受限时无法继续的问题；Windows、Android 和 iOS 支持应用内登录，登录会话仅加密保存在当前设备，并在解析失败后自动重试。"
+          --notes "1.2.0：全面重构抖音/快手/小红书/B站/TikTok/X等多平台无水印解析与多清晰度提取；升级 yt-dlp 2026.12.6 与 curl_cffi；修复中文安装路径证书读取失败、快手 1080p HLS 封装与 TUN 代理断连；新增图集一键批量保存与可选站点 Cookie 导入。"
           --assets release-assets
           --output release-assets/update-manifest.json
       - name: Publish GitHub Release

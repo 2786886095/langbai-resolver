@@ -4,7 +4,7 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IOS_ROOT="$PROJECT_ROOT/client/ios"
 PYTHON_SUPPORT_URL="${PYTHON_SUPPORT_URL:-https://github.com/beeware/Python-Apple-support/releases/download/3.14-b10/Python-3.14-iOS-support.b10.tar.gz}"
-YTDLP_VERSION="${YTDLP_VERSION:-2026.7.4}"
+YTDLP_VERSION="${YTDLP_VERSION:-2026.12.6}"
 CERTIFI_VERSION="${CERTIFI_VERSION:-2026.6.17}"
 ARCHIVE="$(mktemp -t langbai-python-ios.XXXXXX.tar.gz)"
 

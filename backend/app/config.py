@@ -106,9 +106,9 @@ class Settings:
     instance_id: str = ""
     jamendo_client_id: str | None = None
     audius_api_key: str | None = None
-    update_version: str = "1.1.9"
+    update_version: str = "1.2.0"
     update_notes: str = (
-        "解析缓存与预热、自适应图片预览、全屏缩放、全面媒体格式转换与安装包体积优化。"
+        "重构抖音/快手/小红书/B站/TikTok/X等多平台无水印高清解析；升级 yt-dlp 2026.12.6 与 curl_cffi；修复中文安装路径证书异常与 TUN 代理断连；新增图集一键批量保存与可选站点 Cookie 导入。"
     )
     update_windows_url: str = ""
     update_windows_sha256: str = ""
@@ -194,10 +194,10 @@ class Settings:
             or secrets.token_hex(8),
             jamendo_client_id=os.getenv("JAMENDO_CLIENT_ID", "").strip() or None,
             audius_api_key=os.getenv("AUDIUS_API_KEY", "").strip() or None,
-            update_version=os.getenv("LANGBAI_UPDATE_VERSION", "1.1.9").strip(),
+            update_version=os.getenv("LANGBAI_UPDATE_VERSION", "1.2.0").strip(),
             update_notes=os.getenv(
                 "LANGBAI_UPDATE_NOTES",
-                "解析缓存与预热、自适应图片预览、全面媒体格式转换与安装包体积优化。",
+                "重构抖音/快手/小红书/B站/TikTok/X等多平台无水印高清解析；升级 yt-dlp 2026.12.6 与 curl_cffi；修复中文安装路径证书异常与 TUN 代理断连；新增图集一键批量保存与可选站点 Cookie 导入。",
             ).strip(),
             update_windows_url=os.getenv("LANGBAI_UPDATE_WINDOWS_URL", "").strip(),
             update_windows_sha256=os.getenv(
