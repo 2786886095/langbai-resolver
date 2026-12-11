@@ -669,9 +669,9 @@ def _resolve_douyin_share(
         video_id = _douyin_video_id(page_url)
     if not video_id:
         raise RuntimeError("无法从抖音链接识别作品 ID")
+    path = urllib.parse.urlsplit(page_url).path
+    route = "slides" if re.search(r"/(?:note|slides)/", path) else "video"
     if not html:
-        path = urllib.parse.urlsplit(page_url).path
-        route = "slides" if re.search(r"/(?:note|slides)/", path) else "video"
         _, html = _fetch_public_page(
             f"https://www.iesdouyin.com/share/{route}/{video_id}/", _is_douyin_url, _USER_AGENT
         )
@@ -695,7 +695,10 @@ def _resolve_douyin_share(
     if item is None:
         # The public share page can be a client-rendered shell. Its public
         # JSON feed also serves normal videos; only accept the requested post.
-        query = urllib.parse.urlencode({"aweme_ids": f"[{video_id}]"})
+        params = {"aweme_ids": f"[{video_id}]"}
+        if route == "slides":
+            params["request_source"] = "200"
+        query = urllib.parse.urlencode(params)
         _, body = _fetch_public_page(
             f"https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?{query}",
             _is_douyin_url, _USER_AGENT,
@@ -714,23 +717,34 @@ def _resolve_douyin_share(
     status = item.get("status") or {}
     if any(status.get(key) is True for key in ("is_private", "is_delete", "is_prohibited", "self_see")):
         raise _PublicPostUnavailable("抖音未公开返回该作品。")
+    album = item.get("image_post_info")
+    album = album if isinstance(album, dict) else {}
+    images = [value for value in (item.get("images") or album.get("images") or album.get("image_list") or []) if isinstance(value, dict)]
+    gallery = bool(images) or route == "slides" or item.get("aweme_type") in (2, 68, 150)
+    canonical = f"https://www.douyin.com/{'note' if gallery else 'video'}/{video_id}"
+    previews = []
+    for image in images:
+        for candidate in image.get("url_list") or []:
+            if isinstance(candidate, str) and len(candidate) <= 4096 and re.fullmatch(
+                r"https://(?:[a-z0-9-]+\.)*(?:douyinpic\.com|douyincdn\.com|byteimg\.com)/[^\s\\]+",
+                candidate, re.ASCII | re.IGNORECASE,
+            ):
+                previews.append(candidate)
+                break
     control = item.get("video_control") or {}
     failure = (control.get("download_info") or {}).get("fail_info") or {}
     if item.get("prevent_download") is True or control.get("allow_download") is False or failure.get("reason") or failure.get("code"):
         return {
-            "media_id": uuid.uuid4().hex, "source_url": url, "platform": "Douyin",
+            "media_id": uuid.uuid4().hex, "source_url": canonical, "platform": "Douyin",
             "title": _text(item.get("desc")) or f"抖音作品 {video_id}",
             "creator": _text((item.get("author") or {}).get("nickname")),
-            "duration_seconds": None, "thumbnail_url": None, "options": [],
+            "duration_seconds": None, "thumbnail_url": None, "options": [], "preview_image_urls": previews,
             "warnings": [(_text(failure.get("msg")) or "").partition("，链接已复制")[0] or "该公开作品已被设置为不允许保存。"],
         }
 
     specs: dict[str, dict[str, Any]] = {}
     options: list[dict[str, object]] = []
     video = item.get("video") if isinstance(item.get("video"), dict) else {}
-    album = item.get("image_post_info")
-    album = album if isinstance(album, dict) else {}
-    images = [value for value in (item.get("images") or album.get("images") or album.get("image_list") or []) if isinstance(value, dict)]
     original_play_url = _first_http_url((video.get("play_addr") or {}).get("url_list"))
     download_url = _first_http_url((video.get("download_addr") or {}).get("url_list"))
     play_url = download_url or (
@@ -738,7 +752,7 @@ def _resolve_douyin_share(
     )
     width = _integer(video.get("width"))
     height = _integer(video.get("height"))
-    if should_expose_douyin_video(play_url, len(images)):
+    if not gallery and should_expose_douyin_video(play_url, len(images)):
         resolution = (
             urllib.parse.parse_qs(urllib.parse.urlparse(play_url).query).get(
                 "ratio", [None]
@@ -764,7 +778,7 @@ def _resolve_douyin_share(
 
     cover_url = _first_http_url((video.get("cover") or {}).get("url_list"))
     image_sources: list[tuple[str, str]] = []
-    if cover_url and not images and play_url:
+    if cover_url and not gallery and play_url:
         image_sources.append(("cover", cover_url))
     for index, image in enumerate(images, start=1):
         image_url = _first_http_url(
@@ -772,7 +786,7 @@ def _resolve_douyin_share(
         )
         if image_url:
             image_sources.append((str(index), image_url))
-    for label, image_url in image_sources[:20]:
+    for label, image_url in image_sources:
         extension = (
             Path(urllib.parse.urlparse(image_url).path).suffix.lstrip(".").lower()
         )
@@ -800,7 +814,7 @@ def _resolve_douyin_share(
     title = _text(item.get("desc")) or f"抖音作品 {video_id}"
     author = item.get("author") if isinstance(item.get("author"), dict) else {}
     _CACHE[media_id] = {
-        "source_url": url,
+        "source_url": canonical,
         "title": title,
         "specs": specs,
         "douyin_cookie": cookie_header,
@@ -810,10 +824,11 @@ def _resolve_douyin_share(
     duration_ms = _integer(video.get("duration"))
     return {
         "media_id": media_id,
-        "source_url": url,
+        "source_url": canonical,
         "title": title,
         "creator": _text(author.get("nickname")),
         "platform": "Douyin",
+        "preview_image_urls": previews,
         "duration_seconds": duration_ms // 1000 if duration_ms else None,
         "thumbnail_url": cover_url,
         "options": options,

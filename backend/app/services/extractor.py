@@ -751,7 +751,8 @@ class ResolverService:
         if not video_id:
             raise ValueError("无法从抖音链接识别作品 ID")
 
-        share_url = f"https://www.iesdouyin.com/share/{content_kind}/{video_id}/"
+        share_route = "slides" if content_kind == "note" else "video"
+        share_url = f"https://www.iesdouyin.com/share/{share_route}/{video_id}/"
         if landing_html is None:
             _, landing_html = self._fetch_douyin_page(share_url, cookie_header)
         soup = BeautifulSoup(landing_html, "html.parser")
@@ -786,7 +787,11 @@ class ResolverService:
         if not item:
             # Current share pages often render only a shell; the public page
             # loads its post by ID from this first-party JSON resource.
-            query = urlencode({"aweme_ids": f"[{video_id}]"})
+            params = {"aweme_ids": f"[{video_id}]"}
+            if content_kind == "note":
+                # This is the request made by the public slides page itself.
+                params["request_source"] = "200"
+            query = urlencode(params)
             _, raw = self._fetch_douyin_page(
                 f"https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?{query}"
             )
@@ -818,14 +823,29 @@ class ResolverService:
             ))
 
         control = item.get("video_control")
-        restricted = item.get("prevent_download") is True or (
-            isinstance(control, dict) and control.get("allow_download") is False
-        )
-        images = item.get("images")
+        control = control if isinstance(control, dict) else {}
+        download_info = control.get("download_info")
+        failure = download_info.get("fail_info") if isinstance(download_info, dict) else None
+        failure = failure if isinstance(failure, dict) else {}
+        restricted = (item.get("prevent_download") is True or control.get("allow_download") is False
+                      or bool(failure.get("reason")) or bool(failure.get("code")))
+        album = item.get("image_post_info")
+        album = album if isinstance(album, dict) else {}
+        images = item.get("images") or album.get("images") or album.get("image_list")
         images = images if isinstance(images, list) else []
         # A still-image post may also expose a generated slideshow. Preserve
         # the actual images rather than treating the slideshow as the post.
-        gallery = bool(images) and (content_kind == "note" or item.get("aweme_type") in (2, 68, 150))
+        gallery = bool(images) or content_kind == "note" or item.get("aweme_type") in (2, 68, 150)
+        previews = []
+        for image in images:
+            # Do not expose a download URL, slideshow, or video cover as a preview.
+            for candidate in urls_for(image, "url_list"):
+                if (len(candidate) <= 4096 and re.fullmatch(
+                    r"https://(?:[a-z0-9-]+\.)*(?:douyinpic\.com|douyincdn\.com|byteimg\.com)/[^\s\\]+",
+                    candidate, re.ASCII | re.IGNORECASE,
+                )):
+                    previews.append(candidate)
+                    break
         play_url, fallback_play_urls = _select_douyin_play_urls(video.get("play_addr"))
         downloads = urls_for(video.get("download_addr"), "url_list")
         if downloads:
@@ -886,14 +906,15 @@ class ResolverService:
         title = str(item.get("desc") or "").strip() or f"抖音作品 {video_id}"
         media = MediaInfo(
             media_id=media_id,
-            source_url=f"https://www.douyin.com/{'note' if gallery else content_kind}/{video_id}",
+            source_url=f"https://www.douyin.com/{'note' if gallery else 'video'}/{video_id}",
             title=title,
             creator=str(author.get("nickname") or "").strip() or None,
             platform="Douyin",
             duration_seconds=(_as_int(video.get("duration")) or 0) // 1000 or None,
             thumbnail_url=cover_url,
+            preview_image_urls=previews,
             options=[spec.option for spec in specs.values()],
-            warnings=["抖音未开放该作品的保存权限，可打开原作品观看。"] if restricted
+            warnings=["抖音未开放该作品的保存权限。"] if restricted
             else ["媒体来自抖音匿名分享页。"],
         )
         return ResolvedEntry(media=media, specs=specs, created_at=time.time())

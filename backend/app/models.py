@@ -39,6 +39,8 @@ class MediaInfo(BaseModel):
     platform: str
     duration_seconds: int | None = None
     thumbnail_url: str | None = None
+    # First-party display images, independent of download options.
+    preview_image_urls: list[str] = Field(default_factory=list)
     options: list[MediaOption]
     warnings: list[str] = Field(default_factory=list)
 

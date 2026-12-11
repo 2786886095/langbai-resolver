@@ -62,6 +62,7 @@ class MediaInfo {
     this.creator,
     this.durationSeconds,
     this.thumbnailUrl,
+    this.previewImageUrls = const [],
   });
 
   factory MediaInfo.fromJson(Map<String, dynamic> json) {
@@ -73,6 +74,17 @@ class MediaInfo {
       platform: json['platform'] as String,
       durationSeconds: (json['duration_seconds'] as num?)?.toInt(),
       thumbnailUrl: json['thumbnail_url'] as String?,
+      previewImageUrls:
+          (json['preview_image_urls'] as List<dynamic>? ?? const [])
+              .whereType<String>()
+              .where((value) {
+                final uri = Uri.tryParse(value);
+                return uri != null &&
+                    uri.scheme == 'https' &&
+                    uri.host.isNotEmpty &&
+                    uri.userInfo.isEmpty;
+              })
+              .toList(growable: false),
       options: (json['options'] as List<dynamic>)
           .map((item) => MediaOption.fromJson(item as Map<String, dynamic>))
           .toList(growable: false),
@@ -89,6 +101,9 @@ class MediaInfo {
   final String platform;
   final int? durationSeconds;
   final String? thumbnailUrl;
+
+  /// Official display images, in post order. Never use these to create a job.
+  final List<String> previewImageUrls;
   final List<MediaOption> options;
   final List<String> warnings;
 
@@ -142,20 +157,20 @@ class DownloadJob {
   }
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'state': state.name,
-        'progress': progress,
-        if (filename != null) 'filename': filename,
-        if (error != null) 'error': error,
-        if (downloadedBytes != null) 'downloaded_bytes': downloadedBytes,
-        if (totalBytes != null) 'total_bytes': totalBytes,
-        if (speedBytesPerSecond != null)
-          'speed_bytes_per_second': speedBytesPerSecond,
-        if (averageSpeedBytesPerSecond != null)
-          'average_speed_bytes_per_second': averageSpeedBytesPerSecond,
-        if (etaSeconds != null) 'eta_seconds': etaSeconds,
-        if (downloadUrl != null) 'download_url': downloadUrl,
-      };
+    'id': id,
+    'state': state.name,
+    'progress': progress,
+    if (filename != null) 'filename': filename,
+    if (error != null) 'error': error,
+    if (downloadedBytes != null) 'downloaded_bytes': downloadedBytes,
+    if (totalBytes != null) 'total_bytes': totalBytes,
+    if (speedBytesPerSecond != null)
+      'speed_bytes_per_second': speedBytesPerSecond,
+    if (averageSpeedBytesPerSecond != null)
+      'average_speed_bytes_per_second': averageSpeedBytesPerSecond,
+    if (etaSeconds != null) 'eta_seconds': etaSeconds,
+    if (downloadUrl != null) 'download_url': downloadUrl,
+  };
 
   final String id;
   final JobState state;
@@ -180,21 +195,20 @@ class DownloadJob {
     double? averageSpeedBytesPerSecond,
     int? etaSeconds,
     String? downloadUrl,
-  }) =>
-      DownloadJob(
-        id: id,
-        state: state ?? this.state,
-        progress: progress ?? this.progress,
-        filename: filename ?? this.filename,
-        error: error ?? this.error,
-        downloadedBytes: downloadedBytes ?? this.downloadedBytes,
-        totalBytes: totalBytes ?? this.totalBytes,
-        speedBytesPerSecond: speedBytesPerSecond ?? this.speedBytesPerSecond,
-        averageSpeedBytesPerSecond:
-            averageSpeedBytesPerSecond ?? this.averageSpeedBytesPerSecond,
-        etaSeconds: etaSeconds ?? this.etaSeconds,
-        downloadUrl: downloadUrl ?? this.downloadUrl,
-      );
+  }) => DownloadJob(
+    id: id,
+    state: state ?? this.state,
+    progress: progress ?? this.progress,
+    filename: filename ?? this.filename,
+    error: error ?? this.error,
+    downloadedBytes: downloadedBytes ?? this.downloadedBytes,
+    totalBytes: totalBytes ?? this.totalBytes,
+    speedBytesPerSecond: speedBytesPerSecond ?? this.speedBytesPerSecond,
+    averageSpeedBytesPerSecond:
+        averageSpeedBytesPerSecond ?? this.averageSpeedBytesPerSecond,
+    etaSeconds: etaSeconds ?? this.etaSeconds,
+    downloadUrl: downloadUrl ?? this.downloadUrl,
+  );
 
   DownloadJob waitingForPublication() =>
       copyWith(state: JobState.running, progress: 0);
@@ -209,11 +223,11 @@ class DownloadJob {
 }
 
 int? _intFromJson(Object? value) => switch (value) {
-      final int number => number,
-      final num number => number.toInt(),
-      final String text => int.tryParse(text),
-      _ => null,
-    };
+  final int number => number,
+  final num number => number.toInt(),
+  final String text => int.tryParse(text),
+  _ => null,
+};
 
 class MusicSearchResult {
   const MusicSearchResult({

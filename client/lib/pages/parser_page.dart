@@ -17,6 +17,7 @@ import '../services/link_detector.dart';
 import '../services/local_media_service.dart';
 import '../services/service_credential_store.dart';
 import '../theme/langbai_theme.dart';
+import '../widgets/douyin_video_preview.dart';
 import 'douyin_login_page.dart';
 
 const _defaultApiUrl = String.fromEnvironment(
@@ -1205,6 +1206,14 @@ class _ParserPageState extends State<ParserPage> {
 
   Widget _buildMediaCard(BuildContext context, MediaInfo media) {
     final kinds = media.availableKinds;
+    final officialPlayer = douyinPlayerFor(media);
+    final videoPreview = officialPlayer == null
+        ? null
+        : DouyinVideoPreview(
+            key: ValueKey(officialPlayer),
+            url: officialPlayer,
+            openOriginal: () => _openSource(Uri.parse(media.sourceUrl)),
+          );
     if (kinds.isEmpty) {
       final source = _resolvedSource;
       return LangbaiCard(
@@ -1216,7 +1225,17 @@ class _ParserPageState extends State<ParserPage> {
               _MediaDetails(media: media),
               const SizedBox(height: 12),
               for (final message in media.warnings) Text(message),
-              if (source != null &&
+              if (media.previewImageUrls.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                _ReadOnlyGallery(
+                  key: ValueKey(media.mediaId),
+                  urls: media.previewImageUrls,
+                ),
+              ],
+              if (videoPreview != null) ...[
+                const SizedBox(height: 12),
+                videoPreview,
+              ] else if (source != null &&
                   (source.scheme == 'https' || source.scheme == 'http') &&
                   source.host.isNotEmpty &&
                   source.userInfo.isEmpty) ...[
@@ -1289,6 +1308,10 @@ class _ParserPageState extends State<ParserPage> {
               ),
             ],
             const SizedBox(height: 22),
+            if (videoPreview != null && _kind == AssetKind.video) ...[
+              videoPreview,
+              const SizedBox(height: 14),
+            ],
             if (kinds.length == 1)
               Row(
                 children: [
@@ -1527,6 +1550,62 @@ class _MediaPreview extends StatelessWidget {
   }
 }
 
+class _ReadOnlyGallery extends StatefulWidget {
+  const _ReadOnlyGallery({super.key, required this.urls});
+  final List<String> urls;
+
+  @override
+  State<_ReadOnlyGallery> createState() => _ReadOnlyGalleryState();
+}
+
+class _ReadOnlyGalleryState extends State<_ReadOnlyGallery> {
+  int _page = 0;
+  @override
+  Widget build(BuildContext context) {
+    final url = widget.urls[_page];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 2,
+          children: [
+            Text('图文预览 · ${_page + 1} / ${widget.urls.length}'),
+            IconButton(
+              tooltip: '上一张',
+              onPressed: _page == 0 ? null : () => setState(() => _page--),
+              icon: const Icon(Icons.chevron_left),
+            ),
+            IconButton(
+              tooltip: '下一张',
+              onPressed: _page + 1 == widget.urls.length
+                  ? null
+                  : () => setState(() => _page++),
+              icon: const Icon(Icons.chevron_right),
+            ),
+            IconButton(
+              tooltip: '放大预览',
+              onPressed: () => _showFullscreenPreview(context, url),
+              icon: const Icon(Icons.zoom_out_map_rounded),
+            ),
+          ],
+        ),
+        LayoutBuilder(
+          builder: (context, constraints) => SizedBox(
+            width: double.infinity,
+            height: (constraints.maxWidth * .85).clamp(220.0, 520.0),
+            child: _NetworkPreview(
+              key: ValueKey('read-only-gallery-$_page'),
+              url: url,
+              cacheWidth: 1280,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _NetworkPreview extends StatefulWidget {
   const _NetworkPreview({
     super.key,
@@ -1550,7 +1629,10 @@ class _NetworkPreviewState extends State<_NetworkPreview> {
     final provider = ResizeImage.resizeIfNeeded(
       widget.cacheWidth,
       null,
-      NetworkImage(widget.url),
+      NetworkImage(
+        widget.url,
+        webHtmlElementStrategy: WebHtmlElementStrategy.fallback,
+      ),
     );
     await provider.evict();
     if (mounted) setState(() => _generation++);
@@ -1560,6 +1642,7 @@ class _NetworkPreviewState extends State<_NetworkPreview> {
   Widget build(BuildContext context) {
     final image = Image.network(
       widget.url,
+      webHtmlElementStrategy: WebHtmlElementStrategy.fallback,
       key: ValueKey('${widget.url}-$_generation'),
       fit: BoxFit.contain,
       alignment: Alignment.center,
@@ -1655,6 +1738,7 @@ Future<void> _showFullscreenPreview(BuildContext context, String url) {
                 child: Center(
                   child: Image.network(
                     url,
+                    webHtmlElementStrategy: WebHtmlElementStrategy.fallback,
                     fit: BoxFit.contain,
                     filterQuality: FilterQuality.high,
                     gaplessPlayback: true,

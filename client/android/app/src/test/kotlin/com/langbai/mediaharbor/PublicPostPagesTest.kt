@@ -30,4 +30,12 @@ class PublicPostPagesTest {
         assertEquals("yes", PublicPostPages.douyinDetail(html, "222")?.getString("desc"))
         assertNull(PublicPostPages.douyinDetail(html, "999"))
     }
+
+    @Test fun canonicalDouyinTypeAndDisplayOnlyImages() {
+        val image = "https://p96-sign.douyinpic.com/1.webp"
+        val row = JSONObject("""{"aweme_type":0,"video_control":{"allow_download":false},"images":[{"url_list":["https://unknown.test/x","$image"],"download_url_list":["https://example.org/other"]}]}""")
+        assertEquals("https://www.douyin.com/note/123", PublicPostPages.douyinCanonical(row, "123", "video"))
+        assertEquals(listOf(image), PublicPostPages.douyinPreviews(PublicPostPages.douyinImages(row)))
+        assertEquals("https://www.douyin.com/video/123", PublicPostPages.douyinCanonical(JSONObject(), "123", "video"))
+    }
 }

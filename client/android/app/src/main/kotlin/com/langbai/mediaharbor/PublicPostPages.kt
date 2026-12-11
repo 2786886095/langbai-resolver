@@ -43,6 +43,25 @@ internal object PublicPostPages {
 
     fun matchingItem(rows: JSONArray?, id: String) = objects(rows).firstOrNull { it.optString("aweme_id") == id }
 
+    fun douyinImages(item: JSONObject): JSONArray? {
+        val album = item.optJSONObject("image_post_info")
+        return item.optJSONArray("images")?.takeIf { it.length() > 0 }
+            ?: album?.optJSONArray("images") ?: album?.optJSONArray("image_list")
+    }
+
+    fun douyinCanonical(item: JSONObject, id: String, route: String): String {
+        val note = route == "slides" || (douyinImages(item)?.length() ?: 0) > 0 || item.optInt("aweme_type") in setOf(2,68,150)
+        return "https://www.douyin.com/${if (note) "note" else "video"}/$id"
+    }
+
+    fun douyinPreviews(images: JSONArray?): List<String> {
+        val approved = Regex("""https://(?:[a-z0-9-]+\.)*(?:douyinpic\.com|douyincdn\.com|byteimg\.com)/[^\s\\]+""", RegexOption.IGNORE_CASE)
+        return objects(images).mapNotNull { image ->
+            val urls = image.optJSONArray("url_list") ?: return@mapNotNull null
+            (0 until urls.length()).mapNotNull { urls.opt(it) as? String }.firstOrNull { it.length <= 4096 && approved.matches(it) }
+        }.toList()
+    }
+
     private fun mediaUrl(obj: JSONObject, key: String, host: String, prefix: String = "/"): String? {
         val url = obj.optString(key)
         val uri = if (url.length <= 4096) runCatching { URI(url) }.getOrNull() else null

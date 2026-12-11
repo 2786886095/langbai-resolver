@@ -19,6 +19,7 @@ class _DouyinLoginPageState extends State<DouyinLoginPage> {
   bool _preparing = true;
   bool _checking = false;
   bool _reading = false;
+  bool _returnRequested = false;
   Timer? _sessionTimer;
   double _progress = 0;
   String? _error;
@@ -56,12 +57,21 @@ class _DouyinLoginPageState extends State<DouyinLoginPage> {
     super.dispose();
   }
 
-  Future<void> _finishLogin({bool manual = true}) async {
+  Future<void> _finishLogin({
+    bool manual = true,
+    bool returning = false,
+  }) async {
     final controller = _controller;
-    if (controller == null ||
-        _reading ||
-        !mounted ||
-        ModalRoute.of(context)?.isCurrent != true) {
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    if (returning) {
+      _returnRequested = true;
+      _sessionTimer?.cancel();
+    }
+    // A Back gesture and the poll timer may race. The in-flight capture owns
+    // the pop and must finish persisting the session before notifying ParserPage.
+    if (_reading) return;
+    if (controller == null) {
+      if (_returnRequested) Navigator.pop(context, false);
       return;
     }
     _reading = true;
@@ -72,16 +82,27 @@ class _DouyinLoginPageState extends State<DouyinLoginPage> {
       });
     }
     try {
-      final captured = await DouyinSessionService.instance.capture(controller);
+      var captured = await DouyinSessionService.instance.capture(controller);
       if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
-      if (captured) {
+      if (!captured && _returnRequested && !returning) {
+        // The in-flight poll may have snapshotted the anonymous jar just
+        // before QR confirmation. Re-read once after the Back request.
+        captured = await DouyinSessionService.instance.capture(controller);
+        if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      }
+      if (captured || _returnRequested) {
         _sessionTimer?.cancel();
-        Navigator.pop(context, true);
+        Navigator.pop(context, captured);
       } else if (manual) {
         setState(() => _error = '尚未收到此应用内官方页面的会话。请确认已在此页完成登录，并稍等片刻。');
       }
     } on Object {
-      if (mounted && manual) setState(() => _error = '无法读取或保存本机会话，请检查应用存储后重试。');
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      if (_returnRequested) {
+        Navigator.pop(context, false);
+      } else if (manual) {
+        setState(() => _error = '无法读取或保存本机会话，请检查应用存储后重试。');
+      }
     } finally {
       _reading = false;
       if (mounted && manual) setState(() => _checking = false);
@@ -102,6 +123,16 @@ class _DouyinLoginPageState extends State<DouyinLoginPage> {
 
   @override
   Widget build(BuildContext context) {
+    return PopScope<bool>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) unawaited(_finishLogin(manual: false, returning: true));
+      },
+      child: _loginScreen(context),
+    );
+  }
+
+  Widget _loginScreen(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         title: const Text('抖音登录'),

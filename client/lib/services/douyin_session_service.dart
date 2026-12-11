@@ -133,10 +133,12 @@ class DouyinSessionService {
     final manager = CookieManager.instance(
       webViewEnvironment: _webViewEnvironment,
     );
-    final cookies = await manager.getCookies(
-      url: WebUri(_douyinCookieUrl),
-      webViewController: controller,
-    );
+    final cookies = await manager
+        .getCookies(
+          url: WebUri(_douyinCookieUrl),
+          webViewController: controller,
+        )
+        .timeout(const Duration(seconds: 5));
     final header = sanitizeDouyinCookieHeader(
       cookies.map((cookie) => MapEntry(cookie.name, '${cookie.value}')),
     );
@@ -155,9 +157,7 @@ class DouyinSessionService {
     // After restarting the app the WebView2 environment may not exist yet.
     // Clearing the default profile would leave the app's login profile intact.
     final environment = await prepareWebView();
-    final manager = CookieManager.instance(
-      webViewEnvironment: environment,
-    );
+    final manager = CookieManager.instance(webViewEnvironment: environment);
     for (final url in const [
       'https://www.douyin.com/',
       'https://v.douyin.com/',

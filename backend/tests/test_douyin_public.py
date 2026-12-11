@@ -120,6 +120,18 @@ def test_cookie_only_on_standard_https_douyin_web_origins():
         assert not _may_send_douyin_cookie(url)
 
 
+def test_readonly_gallery_uses_slides_context_and_keeps_display_only_urls(monkeypatch, service):
+    urls = [f"https://p96-sign.douyinpic.com/post/{n}.webp" for n in (1, 2, 3)]
+    row = {"aweme_id": POST, "aweme_type": 0, "prevent_download": True,
+           "images": [{"url_list": ["https://not-douyin.test/x", u], "download_url_list": ["https://cdn.example/download"]} for u in urls]}
+    calls = install(monkeypatch, service, source=NOTE, response={"status_code": 0, "aweme_details": [row]})
+    entry = service._resolve_douyin_share(NOTE)
+    assert calls[0][0] == f"https://www.iesdouyin.com/share/slides/{POST}/"
+    assert parse_qs(urlsplit(calls[1][0]).query)["request_source"] == ["200"]
+    assert len(calls) == 2 and entry.media.source_url == NOTE
+    assert entry.media.preview_image_urls == urls and not entry.specs and not entry.media.options
+
+
 def test_share_redirect_rebuilds_request_without_resending_session(monkeypatch, service):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *_: [
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))

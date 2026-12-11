@@ -1175,7 +1175,8 @@ class MainActivity : FlutterActivity() {
             fetchPublicPage("https://www.iesdouyin.com/share/$route/$videoId/", DOUYIN_MOBILE_USER_AGENT, ::isDouyinUrl).second
         }
         val detail = PublicPostPages.douyinDetail(html, videoId) ?: run {
-            val api = "https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?aweme_ids=%5B$videoId%5D"
+            val api = "https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?aweme_ids=%5B$videoId%5D" +
+                if (route == "slides") "&request_source=200" else ""
             val data = JSONObject(fetchPublicPage(api, DOUYIN_MOBILE_USER_AGENT, ::isDouyinUrl).second)
             require(data.optInt("status_code", -1) == 0) { "抖音未提供该作品的公开数据" }
             if (PublicPostPages.matchingItem(data.optJSONArray("filter_list"), videoId) != null) throw PublicPostUnavailable()
@@ -1185,10 +1186,14 @@ class MainActivity : FlutterActivity() {
         if (listOf("is_private", "is_delete", "is_prohibited", "self_see").any { status?.optBoolean(it) == true }) throw PublicPostUnavailable()
         val control = detail.optJSONObject("video_control")
         val failure = control?.optJSONObject("download_info")?.optJSONObject("fail_info")
+        val canonical = PublicPostPages.douyinCanonical(detail, videoId, route)
+        val images = PublicPostPages.douyinImages(detail)
+        val previews = PublicPostPages.douyinPreviews(images)
         if (detail.optBoolean("prevent_download") || control?.opt("allow_download") == false || !failure?.optString("reason").isNullOrBlank() || (failure?.optInt("code") ?: 0) != 0) {
             val reason = failure?.optString("msg").orEmpty().substringBefore("，链接已复制").ifBlank { "该公开作品已被设置为不允许保存。" }
             return mapOf(
-                "media_id" to UUID.randomUUID().toString(), "source_url" to sourceUrl, "platform" to "Douyin",
+                "media_id" to UUID.randomUUID().toString(), "source_url" to canonical, "platform" to "Douyin",
+                "preview_image_urls" to previews,
                 "title" to (text(detail, "desc") ?: "抖音作品 $videoId"), "creator" to detail.optJSONObject("author")?.let { text(it, "nickname") },
                 "duration_seconds" to null, "thumbnail_url" to null, "options" to emptyList<Any>(), "warnings" to listOf(reason),
             )
@@ -1196,15 +1201,13 @@ class MainActivity : FlutterActivity() {
         val video = detail.optJSONObject("video") ?: JSONObject()
         val specs = linkedMapOf<String, LocalOption>()
         val options = mutableListOf<Map<String, Any?>>()
-        val album = detail.optJSONObject("image_post_info")
-        val images = detail.optJSONArray("images")?.takeIf { it.length() > 0 } ?: album?.optJSONArray("images") ?: album?.optJSONArray("image_list")
         val imageCount = images?.length() ?: 0
         val originalPlayUrl = firstHttpUrl(video.optJSONObject("play_addr")?.optJSONArray("url_list"))
         val downloadUrl = firstHttpUrl(video.optJSONObject("download_addr")?.optJSONArray("url_list"))
         val playUrl = downloadUrl ?: originalPlayUrl?.let(MediaUrlNormalizer::normalizeDouyinPlayUrl)
         val width = positiveInt(video, "width")
         val height = positiveInt(video, "height")
-        if (MediaUrlNormalizer.shouldExposeDouyinVideo(playUrl, imageCount)) {
+        if (!canonical.contains("/note/") && MediaUrlNormalizer.shouldExposeDouyinVideo(playUrl, imageCount)) {
             val publicPlayUrl = requireNotNull(playUrl)
             val resolution = Uri.parse(publicPlayUrl).getQueryParameter("ratio")
                 ?: if (width != null && height != null) "${width}x$height" else null
@@ -1225,7 +1228,7 @@ class MainActivity : FlutterActivity() {
             )
         }
         val coverUrl = firstHttpUrl(video.optJSONObject("cover")?.optJSONArray("url_list"))
-        if (coverUrl != null && imageCount == 0 && playUrl != null) {
+        if (coverUrl != null && !canonical.contains("/note/") && playUrl != null) {
             val extension = extensionFromUrl(coverUrl, "jpg")
             specs["image:cover"] = LocalOption(
                 "image",
@@ -1242,7 +1245,7 @@ class MainActivity : FlutterActivity() {
             )
         }
         if (images != null) {
-            for (index in 0 until minOf(images.length(), 20)) {
+            for (index in 0 until images.length()) {
                 val image = images.optJSONObject(index) ?: continue
                 val imageUrl = firstHttpUrl(
                     image.optJSONArray("url_list") ?: image.optJSONArray("download_url_list"),
@@ -1269,16 +1272,17 @@ class MainActivity : FlutterActivity() {
         val title = text(detail, "desc") ?: "抖音作品 $videoId"
         val author = detail.optJSONObject("author")
         resolved[mediaId] = LocalMedia(
-            sourceUrl,
+            canonical,
             title,
             specs,
         )
         return mapOf(
             "media_id" to mediaId,
-            "source_url" to sourceUrl,
+            "source_url" to canonical,
             "title" to title,
             "creator" to author?.let { text(it, "nickname") },
             "platform" to "Douyin",
+            "preview_image_urls" to previews,
             "duration_seconds" to positiveInt(video, "duration")?.div(1000),
             "thumbnail_url" to coverUrl,
             "options" to options,

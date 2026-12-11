@@ -44,6 +44,20 @@ class PublicBridgeTests(unittest.TestCase):
         self.assertEqual(result["warnings"], ["视频暂时无法保存"])
         self.assertNotIn(result["media_id"], bridge._CACHE)
 
+    def test_short_video_and_slides_links_yield_canonical_urls_even_when_saving_is_disabled(self):
+        image = "https://p96-sign.douyinpic.com/test.webp"
+        short = "https://v.douyin.com/fixture/"
+        for route, expected in [("slides", "note"), ("video", "video")]:
+            row = {"aweme_id": self.uid, "prevent_download": True,
+                   "images": [{"url_list": [image]}] if route == "slides" else []}
+            page = f"https://www.iesdouyin.com/share/{route}/{self.uid}/"
+            with patch.object(bridge, "_fetch_public_page", side_effect=[(page, "<html/>"), ("feed", json.dumps({"status_code": 0, "aweme_details": [row]}))]) as fetch:
+                result = bridge._resolve_douyin_share(short)
+            self.assertEqual(result["source_url"], f"https://www.douyin.com/{expected}/{self.uid}")
+            self.assertEqual(result["preview_image_urls"], [image] if route == "slides" else [])
+            self.assertEqual(result["options"], [])
+            self.assertEqual("request_source=200" in fetch.call_args.args[0], route == "slides")
+
     def test_api_cannot_supply_related_post(self):
         payload = {"status_code": 0, "aweme_details": [{"aweme_id": "wrong"}]}
         with patch.object(bridge, "_fetch_public_page", side_effect=[(self.source, ""), ("api", json.dumps(payload))]):
