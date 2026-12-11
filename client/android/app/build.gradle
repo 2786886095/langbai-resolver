@@ -93,6 +93,8 @@ dependencies {
     implementation "io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1"
     implementation "androidx.documentfile:documentfile:1.1.0"
     testImplementation "junit:junit:4.13.2"
+    // Host JVM tests need the Android JSON implementation, not the SDK method stubs.
+    testImplementation "com.vaadin.external.google:android-json:0.0.20131108.vaadin1"
 }
 
 flutter {

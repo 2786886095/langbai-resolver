@@ -4,12 +4,20 @@ import asyncio
 import ipaddress
 import socket
 import threading
+import time
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Iterator
 from urllib.parse import urljoin, urlparse
 
 import httpx
+
+_TRANSIENT_HTTPX_ERRORS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+)
 
 
 _ORIGINAL_GETADDRINFO = socket.getaddrinfo
@@ -230,8 +238,19 @@ def stream_public_response(
             request = client.build_request(
                 method, current, headers=current_headers, **kwargs
             )
-            with guarded_dns_resolution(allow_fake_ip_dns):
-                response = client.send(request, stream=True, follow_redirects=False)
+            max_attempts = 4 if method.upper() in {"GET", "HEAD"} else 1
+            for attempt in range(max_attempts):
+                try:
+                    with guarded_dns_resolution(allow_fake_ip_dns):
+                        response = client.send(
+                            request, stream=True, follow_redirects=False
+                        )
+                    break
+                except _TRANSIENT_HTTPX_ERRORS:
+                    if attempt >= max_attempts - 1:
+                        raise
+                    time.sleep(0.2 * (attempt + 1))
+            assert response is not None
             validate_response_peer(response, target, allow_fake_ip_dns)
             next_url = _redirect_target(response, current)
             if not next_url:
@@ -274,10 +293,19 @@ async def stream_public_response_async(
             request = client.build_request(
                 method, current, headers=current_headers, **kwargs
             )
-            with guarded_dns_resolution(allow_fake_ip_dns):
-                response = await client.send(
-                    request, stream=True, follow_redirects=False
-                )
+            max_attempts = 4 if method.upper() in {"GET", "HEAD"} else 1
+            for attempt in range(max_attempts):
+                try:
+                    with guarded_dns_resolution(allow_fake_ip_dns):
+                        response = await client.send(
+                            request, stream=True, follow_redirects=False
+                        )
+                    break
+                except _TRANSIENT_HTTPX_ERRORS:
+                    if attempt >= max_attempts - 1:
+                        raise
+                    await asyncio.sleep(0.2 * (attempt + 1))
+            assert response is not None
             validate_response_peer(response, target, allow_fake_ip_dns)
             next_url = _redirect_target(response, current)
             if not next_url:

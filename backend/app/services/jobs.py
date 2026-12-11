@@ -23,19 +23,22 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from app.config import Settings
+
 import httpx
 import yt_dlp
 from bs4 import BeautifulSoup
 from PIL import Image, ImageOps, ImageSequence
 
-from app.config import Settings
 from app.models import DownloadJob, JobState
 from app.services.extractor import (
     DownloadSpec,
     ResolverService,
     SafeYoutubeDL,
+    _is_tiktok_url,
     temporary_bilibili_cookie_file,
     temporary_douyin_cookie_file,
+    temporary_netscape_cookie_file,
 )
 from app.services.security import (
     UnsafeUrlError,
@@ -390,16 +393,22 @@ def _run_ytdlp_worker(
             )
         )
 
+    outtmpl = (
+        str(job_dir / "media.%(ext)s")
+        if spec.extractor_source_url
+        else str(job_dir / "%(title).80B [%(id).32B].%(ext)s")
+    )
     options: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "format": spec.selector or "bestvideo+bestaudio/best",
-        "outtmpl": str(job_dir / "%(title).120B [%(id)s].%(ext)s"),
+        "outtmpl": outtmpl,
         "continuedl": True,
         "overwrites": False,
-        "retries": 4,
-        "fragment_retries": 4,
+        "retries": 5,
+        "extractor_retries": 4,
+        "fragment_retries": 5,
         "socket_timeout": 30,
         "max_filesize": settings.max_download_bytes,
         "concurrent_fragment_downloads": 1,
@@ -407,12 +416,6 @@ def _run_ytdlp_worker(
         "external_downloader": {"m3u8": "native", "dash": "native"},
         "match_filter": _reject_unsafe_ytdlp_info,
         "progress_hooks": [progress_hook],
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 Chrome/124.0 Safari/537.36"
-            )
-        },
     }
     if spec.option.kind.value == "video" and spec.option.requires_merge:
         options["merge_output_format"] = (
@@ -430,24 +433,52 @@ def _run_ytdlp_worker(
         ]
     if settings.ffmpeg_location:
         options["ffmpeg_location"] = str(settings.ffmpeg_location)
-    if spec.headers:
-        options["http_headers"].update(spec.headers)
+        tool_dir = (
+            settings.ffmpeg_location
+            if settings.ffmpeg_location.is_dir()
+            else settings.ffmpeg_location.parent
+        )
+        tool_dir_str = str(tool_dir)
+        current_path = os.environ.get("PATH", "")
+        if tool_dir_str and tool_dir_str not in current_path.split(os.pathsep):
+            os.environ["PATH"] = (
+                f"{tool_dir_str}{os.pathsep}{current_path}"
+                if current_path
+                else tool_dir_str
+            )
+    if spec.headers and spec.extractor_source_url:
+        options["http_headers"] = dict(spec.headers)
 
     try:
         job_dir.mkdir(parents=True, exist_ok=True)
         cookie_context = (
-            temporary_douyin_cookie_file(spec.cookie_header)
+            temporary_netscape_cookie_file(spec.cookie_header)
+            if spec.cookie_site == "netscape"
+            else temporary_douyin_cookie_file(spec.cookie_header)
             if spec.cookie_site == "douyin"
             else temporary_bilibili_cookie_file(spec.cookie_header)
         )
         with cookie_context as cookie_file:
             if cookie_file:
                 options["cookiefile"] = cookie_file
-            with SafeYoutubeDL(
-                options,
-                allow_fake_ip_dns=settings.allow_fake_ip_dns,
-            ) as ydl:
-                ydl.download([source_url])
+            max_attempts = 3 if _is_tiktok_url(source_url) else 1
+            for attempt in range(max_attempts):
+                try:
+                    with SafeYoutubeDL(
+                        options,
+                        allow_fake_ip_dns=settings.allow_fake_ip_dns,
+                    ) as ydl:
+                        ydl.download([source_url])
+                    break
+                except yt_dlp.utils.DownloadError as exc:
+                    if (
+                        attempt < max_attempts - 1
+                        and "403" in str(exc)
+                        and "tiktok" in str(exc).lower()
+                    ):
+                        time.sleep(0.4 * (attempt + 1))
+                        continue
+                    raise
         files = [
             path
             for path in job_dir.iterdir()
@@ -838,10 +869,17 @@ class JobManager:
                 else:
                     path = await self._download_ytdlp_isolated(
                         job_id,
-                        entry.media.source_url,
+                        spec.extractor_source_url or entry.media.source_url,
                         spec,
                         job_dir,
                     )
+                    if spec.extractor_source_url and path.stem == "media":
+                        desired = (
+                            job_dir / f"{_safe_stem(entry.media.title)[:80]}{path.suffix}"
+                        )
+                        if desired != path:
+                            path.replace(desired)
+                            path = desired
                 self._complete(job_id, path)
             except JobCancelledError:
                 self.cancel(job_id)

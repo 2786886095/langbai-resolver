@@ -1,10 +1,59 @@
 from __future__ import annotations
 
-import os
 import ipaddress
+import os
 import secrets
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
+
+
+def _ensure_ascii_ca_bundle() -> None:
+    """Copy certifi's CA bundle to an ASCII path when installed under non-ASCII directories.
+
+    Windows libcurl / BoringSSL inside curl_cffi fails with curl(77) when CAfile contains
+    non-ASCII characters (for example ``F:\\langbai解析\\backend\\_internal\\certifi\\cacert.pem``).
+    """
+    if os.name != "nt":
+        return
+    try:
+        import certifi
+
+        ca_path = Path(certifi.where())
+        if not ca_path.is_file() or str(ca_path).isascii():
+            return
+        candidates = (
+            os.getenv("LOCALAPPDATA", ""),
+            os.getenv("TEMP", ""),
+            os.getenv("ProgramData", ""),
+            r"C:\ProgramData",
+        )
+        target_dir: Path | None = None
+        for base in candidates:
+            if base and base.isascii():
+                target_dir = Path(base) / "langbai-resolver" / "certs"
+                break
+        if target_dir is None:
+            return
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / "cacert.pem"
+        if not target.is_file() or target.stat().st_size != ca_path.stat().st_size:
+            shutil.copy2(ca_path, target)
+        ascii_path = str(target)
+        os.environ["SSL_CERT_FILE"] = ascii_path
+        os.environ["REQUESTS_CA_BUNDLE"] = ascii_path
+        os.environ["CURL_CA_BUNDLE"] = ascii_path
+        certifi.where = lambda _p=ascii_path: _p  # type: ignore[assignment]
+        import sys
+
+        curl_mod = sys.modules.get("curl_cffi.curl")
+        if curl_mod is not None and hasattr(curl_mod, "DEFAULT_CACERT"):
+            setattr(curl_mod, "DEFAULT_CACERT", ascii_path)
+    except Exception:
+        pass
+
+
+_ensure_ascii_ca_bundle()
 
 
 def _optional_path(name: str) -> Path | None:
@@ -57,9 +106,9 @@ class Settings:
     instance_id: str = ""
     jamendo_client_id: str | None = None
     audius_api_key: str | None = None
-    update_version: str = "1.1.9"
+    update_version: str = "1.2.0"
     update_notes: str = (
-        "解析缓存与预热、自适应图片预览、全屏缩放、全面媒体格式转换与安装包体积优化。"
+        "重构抖音/快手/小红书/B站/TikTok/X等多平台无水印高清解析；升级 yt-dlp 2026.12.6 与 curl_cffi；修复中文安装路径证书异常与 TUN 代理断连；新增图集一键批量保存与可选站点 Cookie 导入。"
     )
     update_windows_url: str = ""
     update_windows_sha256: str = ""
@@ -145,10 +194,10 @@ class Settings:
             or secrets.token_hex(8),
             jamendo_client_id=os.getenv("JAMENDO_CLIENT_ID", "").strip() or None,
             audius_api_key=os.getenv("AUDIUS_API_KEY", "").strip() or None,
-            update_version=os.getenv("LANGBAI_UPDATE_VERSION", "1.1.9").strip(),
+            update_version=os.getenv("LANGBAI_UPDATE_VERSION", "1.2.0").strip(),
             update_notes=os.getenv(
                 "LANGBAI_UPDATE_NOTES",
-                "解析缓存与预热、自适应图片预览、全面媒体格式转换与安装包体积优化。",
+                "重构抖音/快手/小红书/B站/TikTok/X等多平台无水印高清解析；升级 yt-dlp 2026.12.6 与 curl_cffi；修复中文安装路径证书异常与 TUN 代理断连；新增图集一键批量保存与可选站点 Cookie 导入。",
             ).strip(),
             update_windows_url=os.getenv("LANGBAI_UPDATE_WINDOWS_URL", "").strip(),
             update_windows_sha256=os.getenv(

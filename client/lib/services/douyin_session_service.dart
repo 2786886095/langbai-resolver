@@ -12,8 +12,6 @@ const _authenticationCookieNames = <String>{
   'sessionid_ss',
   'sid_guard',
   'sid_tt',
-  'uid_tt',
-  'uid_tt_ss',
   'sid_ucp_v1',
   'ssid_ucp_v1',
 };
@@ -56,11 +54,14 @@ String sanitizeDouyinCookieHeader(Iterable<MapEntry<String, String>> values) {
 
 bool hasAuthenticatedDouyinSession(String? cookieHeader) {
   if (cookieHeader == null || cookieHeader.trim().isEmpty) return false;
-  final names = cookieHeader.split(';').map((item) {
+  return cookieHeader.split(';').any((item) {
     final separator = item.indexOf('=');
-    return (separator < 0 ? '' : item.substring(0, separator)).trim();
+    return separator > 0 &&
+        _authenticationCookieNames.contains(
+          item.substring(0, separator).trim(),
+        ) &&
+        item.substring(separator + 1).trim().isNotEmpty;
   });
-  return names.any(_authenticationCookieNames.contains);
 }
 
 bool isDouyinSessionRequiredError(String message) {
@@ -87,6 +88,7 @@ class DouyinSessionService {
           defaultTargetPlatform == TargetPlatform.windows);
 
   String? _cookieHeader;
+  int _revision = 0;
   WebViewEnvironment? _webViewEnvironment;
 
   String? get cookieHeader => _cookieHeader;
@@ -95,7 +97,9 @@ class DouyinSessionService {
 
   Future<bool> restore() async {
     if (!isSupported) return false;
+    final revision = _revision;
     final stored = await _storage.read(key: _douyinCookieKey);
+    if (_revision != revision) return isLoggedIn;
     final pairs = (stored ?? '').split(';').map((item) {
       final separator = item.indexOf('=');
       final name = (separator < 0 ? '' : item.substring(0, separator)).trim();
@@ -129,26 +133,31 @@ class DouyinSessionService {
     final manager = CookieManager.instance(
       webViewEnvironment: _webViewEnvironment,
     );
-    final cookies = await manager.getCookies(
-      url: WebUri(_douyinCookieUrl),
-      webViewController: controller,
-    );
+    final cookies = await manager
+        .getCookies(
+          url: WebUri(_douyinCookieUrl),
+          webViewController: controller,
+        )
+        .timeout(const Duration(seconds: 5));
     final header = sanitizeDouyinCookieHeader(
       cookies.map((cookie) => MapEntry(cookie.name, '${cookie.value}')),
     );
     if (!hasAuthenticatedDouyinSession(header)) return false;
     await _storage.write(key: _douyinCookieKey, value: header);
+    _revision++;
     _cookieHeader = header;
     return true;
   }
 
   Future<void> logout({bool clearWebCookies = true}) async {
+    _revision++;
     _cookieHeader = null;
     await _storage.delete(key: _douyinCookieKey);
     if (!clearWebCookies || !isSupported) return;
-    final manager = CookieManager.instance(
-      webViewEnvironment: _webViewEnvironment,
-    );
+    // After restarting the app the WebView2 environment may not exist yet.
+    // Clearing the default profile would leave the app's login profile intact.
+    final environment = await prepareWebView();
+    final manager = CookieManager.instance(webViewEnvironment: environment);
     for (final url in const [
       'https://www.douyin.com/',
       'https://v.douyin.com/',
@@ -156,6 +165,13 @@ class DouyinSessionService {
     ]) {
       try {
         await manager.deleteCookies(url: WebUri(url));
+        // On WKWebView an exact domain is needed for parent-domain cookies.
+        await manager.deleteCookies(
+          url: WebUri(url),
+          domain: url.contains('iesdouyin.com')
+              ? '.iesdouyin.com'
+              : '.douyin.com',
+        );
       } on Object {
         // Secure storage is already cleared; a WebView runtime may be absent.
       }

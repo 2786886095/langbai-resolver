@@ -60,6 +60,7 @@ class ApiClient {
     String url, {
     String? bilibiliCookie,
     String? douyinCookie,
+    String? cookiesTxt,
   }) async {
     final response = await _client
         .post(
@@ -69,6 +70,7 @@ class ApiClient {
             'url': url,
             'bilibili_cookie': ?bilibiliCookie,
             'douyin_cookie': ?douyinCookie,
+            'cookies_txt': ?cookiesTxt,
           }),
         )
         .timeout(const Duration(seconds: 75));

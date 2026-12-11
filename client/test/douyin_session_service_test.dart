@@ -24,6 +24,10 @@ void main() {
     ]);
 
     expect(hasAuthenticatedDouyinSession(header), isFalse);
+    expect(
+      hasAuthenticatedDouyinSession('uid_tt=user-id; sessionid='),
+      isFalse,
+    );
   });
 
   test('recognizes native and backend login-required messages', () {
