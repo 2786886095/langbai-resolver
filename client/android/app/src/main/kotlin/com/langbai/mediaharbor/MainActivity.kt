@@ -125,8 +125,9 @@ class MainActivity : FlutterActivity() {
             "getCapabilities" -> result.success(capabilities())
             "resolve" -> runAsync(result) {
                 val input = call.argument<String>("url")?.trim().orEmpty()
-                val url = extractHttpUrl(input)
+                val rawUrl = extractHttpUrl(input)
                     ?: error("未在粘贴内容中找到 http 或 https 链接")
+                val url = normalizeBilibiliUrl(rawUrl)
                 val bilibiliCookie = cleanBilibiliCookie(
                     call.argument<String>("bilibili_cookie"),
                     url,
@@ -135,7 +136,11 @@ class MainActivity : FlutterActivity() {
                     call.argument<String>("douyin_cookie"),
                     url,
                 )
-                resolveLocally(url, bilibiliCookie, douyinCookie)
+                val netscapeCookies = cleanNetscapeCookies(
+                    call.argument<String>("cookies_txt"),
+                    url,
+                )
+                resolveLocally(url, bilibiliCookie, douyinCookie, netscapeCookies)
             }
             "download" -> withLegacyStoragePermission(result) {
                 runAsync(result) {
@@ -653,8 +658,10 @@ class MainActivity : FlutterActivity() {
         url: String,
         bilibiliCookie: String?,
         douyinCookie: String?,
+        netscapeCookies: String? = null,
     ): Map<String, Any?> {
-        val sourceCacheKey = "$url\u0000${bilibiliCookie.orEmpty()}\u0000${douyinCookie.orEmpty()}"
+        val sourceCacheKey =
+            "$url\u0000${bilibiliCookie.orEmpty()}\u0000${douyinCookie.orEmpty()}\u0000${netscapeCookies.orEmpty()}"
         val now = System.currentTimeMillis()
         resolvedBySource[sourceCacheKey]
             ?.takeIf {
@@ -663,6 +670,12 @@ class MainActivity : FlutterActivity() {
             ?.let { return it.payload }
         if (isKuaishouUrl(url)) {
             return cacheResolvedResponse(sourceCacheKey, resolveKuaishouShare(url))
+        }
+        if (isXiaohongshuUrl(url)) {
+            runCatching { resolveXiaohongshuShare(url, netscapeCookies) }
+                .onFailure { if (it is PublicPostUnavailable) throw it }
+                .getOrNull()
+                ?.let { return cacheResolvedResponse(sourceCacheKey, it) }
         }
         PublicPostPages.xUrl(url)?.let { source ->
             val post = runCatching {
@@ -694,7 +707,7 @@ class MainActivity : FlutterActivity() {
                 ?.let { return cacheResolvedResponse(sourceCacheKey, it) }
         }
         val response = try {
-            executeResolverRequest(url, bilibiliCookie, douyinCookie)
+            executeResolverRequest(url, bilibiliCookie, douyinCookie, netscapeCookies)
         } catch (error: Throwable) {
             if (
                 !AndroidErrorFormatter.isOpaqueEngineFailure(error) ||
@@ -703,7 +716,7 @@ class MainActivity : FlutterActivity() {
                 throw error
             }
             runCatching { forceRefreshEngine() }
-            executeResolverRequest(url, bilibiliCookie, douyinCookie)
+            executeResolverRequest(url, bilibiliCookie, douyinCookie, netscapeCookies)
         }
         val root = JSONObject(response.out.trim())
         val effective = effectiveEntry(root)
@@ -753,6 +766,7 @@ class MainActivity : FlutterActivity() {
             specs,
             bilibiliCookie,
             douyinCookie,
+            netscapeCookies,
         )
         if (resolved.size > 80) resolved.keys.firstOrNull()?.let(resolved::remove)
 
@@ -776,6 +790,7 @@ class MainActivity : FlutterActivity() {
             "warnings" to listOfNotNull(
                 bilibiliCookie?.let { "已使用本机加密保存的B站登录会话请求最高画质。" },
                 douyinCookie?.let { "已使用本机加密保存的抖音登录会话。" },
+                netscapeCookies?.let { "已使用本机导入的站点 Cookie 进行解析。" },
                 "由 Android 本机解析，媒体链接不会发送到 langbai 服务器。",
             ),
         ))
@@ -785,9 +800,10 @@ class MainActivity : FlutterActivity() {
         url: String,
         bilibiliCookie: String?,
         douyinCookie: String?,
+        netscapeCookies: String? = null,
     ) = engineLock.read {
         ensureEngine()
-        withResolverCookieFile(bilibiliCookie, douyinCookie) { cookieFile ->
+        withResolverCookieFile(bilibiliCookie, douyinCookie, netscapeCookies) { cookieFile ->
             val request = YoutubeDLRequest(url)
                 .addOption("--dump-single-json")
                 .addOption("--no-playlist")
@@ -887,6 +903,81 @@ class MainActivity : FlutterActivity() {
         return host == "b23.tv" || host == "bilibili.com" || host.endsWith(".bilibili.com")
     }
 
+    private fun normalizeBilibiliUrl(value: String): String {
+        val uri = runCatching { Uri.parse(value) }.getOrNull() ?: return value
+        val host = uri.host.orEmpty().lowercase()
+        return if (host == "m.bilibili.com" || host == "bilibili.com") {
+            uri.buildUpon().authority("www.bilibili.com").build().toString()
+        } else value
+    }
+
+    private fun isXiaohongshuUrl(value: String): Boolean {
+        val host = runCatching { Uri.parse(value).host.orEmpty().lowercase() }.getOrDefault("")
+        return host == "xiaohongshu.com" || host.endsWith(".xiaohongshu.com") ||
+            host == "xhslink.com" || host.endsWith(".xhslink.com")
+    }
+
+    private fun cleanNetscapeCookies(raw: String?, url: String): String? {
+        if (raw.isNullOrBlank()) return null
+        val host = runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
+        if (host.isEmpty()) return null
+        val allowedDomains = NETSCAPE_COMPANION_GROUPS.firstOrNull { group ->
+            group.any { host == it || host.endsWith(".$it") }
+        } ?: run {
+            val parts = host.split('.')
+            if (parts.size >= 2) setOf(host, parts.takeLast(2).joinToString(".")) else setOf(host)
+        }
+        val kept = mutableListOf("# Netscape HTTP Cookie File")
+        var total = kept[0].length
+        for (rawLine in raw.lineSequence()) {
+            var line = rawLine.trim()
+            if (line.isEmpty()) continue
+            var httpOnly = false
+            if (line.startsWith("#HttpOnly_")) {
+                httpOnly = true
+                line = line.removePrefix("#HttpOnly_")
+            } else if (line.startsWith("#")) {
+                continue
+            }
+            val fields = line.split('\t')
+            if (fields.size != 7) continue
+            val cleanDomain = fields[0].trim().lowercase()
+            val name = fields[5].trim()
+            val content = fields[6].trim()
+            if (
+                cleanDomain.isEmpty() ||
+                !name.matches(Regex("[A-Za-z0-9_.-]{1,128}")) ||
+                content.isEmpty() ||
+                content.length > 4096 ||
+                '\r' in content ||
+                '\n' in content
+            ) continue
+            val bareDomain = cleanDomain.trimStart('.')
+            if (allowedDomains.none { bareDomain == it || bareDomain.endsWith(".$it") }) continue
+            val flag = if (fields[1].trim().equals("TRUE", true)) "TRUE" else "FALSE"
+            val path = fields[2].trim().takeIf { it.startsWith("/") } ?: "/"
+            val secure = if (fields[3].trim().equals("TRUE", true)) "TRUE" else "FALSE"
+            val expires = fields[4].trim().takeIf { it.all(Char::isDigit) && it.isNotEmpty() } ?: "0"
+            val prefix = if (httpOnly) "#HttpOnly_" else ""
+            val formatted = "$prefix$cleanDomain\t$flag\t$path\t$secure\t$expires\t$name\t$content"
+            if (total + formatted.length + 1 > 200_000) break
+            kept += formatted
+            total += formatted.length + 1
+        }
+        return kept.joinToString("\n", postfix = "\n").takeIf { kept.size > 1 }
+    }
+
+    private fun <T> withNetscapeCookieFile(cookieText: String?, action: (File?) -> T): T {
+        if (cookieText.isNullOrBlank()) return action(null)
+        val file = File.createTempFile("langbai-cookies-", ".txt", cacheDir)
+        return try {
+            file.writeText(cookieText, Charsets.UTF_8)
+            action(file)
+        } finally {
+            file.delete()
+        }
+    }
+
     private fun <T> withBilibiliCookieFile(cookie: String?, action: (File?) -> T): T {
         if (cookie.isNullOrBlank()) return action(null)
         val file = File.createTempFile("langbai-bilibili-", ".txt", cacheDir)
@@ -930,11 +1021,13 @@ class MainActivity : FlutterActivity() {
     private fun <T> withResolverCookieFile(
         bilibiliCookie: String?,
         douyinCookie: String?,
+        netscapeCookies: String? = null,
         action: (File?) -> T,
-    ): T = if (!douyinCookie.isNullOrBlank()) {
-        withDouyinCookieFile(douyinCookie, action)
-    } else {
-        withBilibiliCookieFile(bilibiliCookie, action)
+    ): T = when {
+        !douyinCookie.isNullOrBlank() -> withDouyinCookieFile(douyinCookie, action)
+        !bilibiliCookie.isNullOrBlank() -> withBilibiliCookieFile(bilibiliCookie, action)
+        !netscapeCookies.isNullOrBlank() -> withNetscapeCookieFile(netscapeCookies, action)
+        else -> action(null)
     }
 
     private fun isDouyinUrl(value: String): Boolean {
@@ -1030,45 +1123,48 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun resolveKuaishouShare(sourceUrl: String): Map<String, Any?> {
-        val (_, html) = fetchKuaishouPage(sourceUrl)
-        val marker = "window.INIT_STATE ="
-        val markerIndex = html.indexOf(marker)
-        val jsonStart = html.indexOf('{', markerIndex + marker.length)
-        val scriptEnd = html.indexOf("</script>", jsonStart)
-        require(markerIndex >= 0 && jsonStart >= 0 && scriptEnd > jsonStart) {
-            "快手匿名分享页没有内嵌作品数据"
+        val (finalUrl, html) = fetchKuaishouPage(sourceUrl)
+        fun extractPhoto(rawHtml: String): JSONObject? {
+            val marker = "window.INIT_STATE ="
+            val markerIndex = rawHtml.indexOf(marker)
+            val jsonStart = rawHtml.indexOf('{', markerIndex + marker.length)
+            val scriptEnd = rawHtml.indexOf("</script>", jsonStart)
+            if (markerIndex < 0 || jsonStart < 0 || scriptEnd <= jsonStart) return null
+            val state = runCatching {
+                JSONObject(rawHtml.substring(jsonStart, scriptEnd).trim().removeSuffix(";"))
+            }.getOrNull() ?: return null
+            return findKuaishouPhoto(state)
         }
-        val state = JSONObject(html.substring(jsonStart, scriptEnd).trim().removeSuffix(";"))
-        val photo = findKuaishouPhoto(state) ?: error("快手匿名分享页没有返回作品详情")
+        val photo = extractPhoto(html) ?: run {
+            val path = Uri.parse(finalUrl).path ?: Uri.parse(sourceUrl).path.orEmpty()
+            val photoId = Regex("/(?:short-video|fw/photo|fw/long-video)/([A-Za-z0-9_-]{6,64})")
+                .find(path)?.groupValues?.get(1)
+            if (photoId != null) {
+                extractPhoto(fetchKuaishouPage("https://v.m.chenzhongtech.com/fw/photo/$photoId").second)
+            } else null
+        } ?: error("快手匿名分享页没有返回作品详情")
+
         val specs = linkedMapOf<String, LocalOption>()
         val options = mutableListOf<Map<String, Any?>>()
-        val width = positiveInt(photo, "width")
-        val height = positiveInt(photo, "height")
-        val playUrl = firstKuaishouUrl(photo.optJSONArray("mainMvUrls"))
-        if (playUrl != null) {
-            val id = "video:kuaishou-share"
-            specs[id] = LocalOption(
-                "video",
-                "mp4",
-                directUrl = playUrl,
-                headers = mapOf(
-                    "User-Agent" to KUAISHOU_MOBILE_USER_AGENT,
-                    "Referer" to "https://v.kuaishou.com/",
-                ),
-            )
-            options += optionMap(
-                id = id,
-                kind = "video",
-                label = "快手公开视频 · MP4",
-                extension = "mp4",
-                resolution = if (width != null && height != null) "${width}x$height" else null,
-            )
-        }
-
-        val imageUrls = linkedSetOf<String>()
+        val kuaishouHeaders = mapOf(
+            "User-Agent" to KUAISHOU_MOBILE_USER_AGENT,
+            "Referer" to "https://v.kuaishou.com/",
+        )
         val postImageUrls = linkedSetOf<String>()
-        val coverUrl = firstKuaishouUrl(photo.optJSONArray("coverUrls"))
-        if (coverUrl != null) imageUrls += coverUrl
+        val extParams = photo.optJSONObject("ext_params")
+        val atlas = extParams?.optJSONObject("atlas")
+        val atlasCdn = atlas?.optJSONArray("cdn")?.optString(0)?.takeIf { it.isNotBlank() } ?: "p2.a.yximgs.com"
+        val atlasList = atlas?.optJSONArray("list")
+        if (atlasList != null) {
+            for (index in 0 until atlasList.length()) {
+                val raw = atlasList.optString(index).trim()
+                if (raw.isEmpty()) continue
+                val url = if (raw.startsWith("http://") || raw.startsWith("https://")) raw
+                    else "https://$atlasCdn${if (raw.startsWith("/")) raw else "/$raw"}"
+                postImageUrls += url
+                if (postImageUrls.size >= 40) break
+            }
+        }
         for (key in listOf("imageUrls", "images")) {
             val values = photo.optJSONArray(key) ?: continue
             for (index in 0 until values.length()) {
@@ -1078,18 +1174,82 @@ class MainActivity : FlutterActivity() {
                     else -> item?.toString()?.trim()
                 }
                 if (imageUrl?.startsWith("http://") == true || imageUrl?.startsWith("https://") == true) {
-                    imageUrls += imageUrl
                     postImageUrls += imageUrl
                 }
-                if (imageUrls.size >= 40) break
+                if (postImageUrls.size >= 40) break
             }
         }
-        if (postImageUrls.isNotEmpty()) {
-            specs.entries.removeAll { it.value.kind == "video" }
-            options.removeAll { it["kind"] == "video" }
-            imageUrls.clear()
-            imageUrls += postImageUrls
+
+        val width = positiveInt(photo, "width")
+        val height = positiveInt(photo, "height")
+        if (postImageUrls.isEmpty()) {
+            data class KsStream(
+                val w: Int,
+                val h: Int,
+                val url: String,
+                val fallback: String?,
+                val qualityLabel: String?,
+                val fileSize: Long?,
+            )
+            val byRes = linkedMapOf<Pair<Int, Int>, KsStream>()
+            val sets = photo.optJSONObject("manifest")?.optJSONArray("adaptationSet")
+            if (sets != null) {
+                for (i in 0 until sets.length()) {
+                    val reps = sets.optJSONObject(i)?.optJSONArray("representation") ?: continue
+                    for (j in 0 until reps.length()) {
+                        val rep = reps.optJSONObject(j) ?: continue
+                        val repUrl = text(rep, "url") ?: continue
+                        if (!repUrl.startsWith("http://") && !repUrl.startsWith("https://")) continue
+                        val repPath = Uri.parse(repUrl).path.orEmpty().lowercase()
+                        if (repPath.endsWith(".m3u8") || repPath.contains("/video-hls/") || repPath.contains("/hls-ts/")) continue
+                        val rw = positiveInt(rep, "width") ?: width ?: 0
+                        val rh = positiveInt(rep, "height") ?: height ?: 0
+                        val fsize = rep.optLong("fileSize", 0L).takeIf { it > 0L }
+                        val fallback = firstHttpUrl(rep.optJSONArray("backupUrl"))
+                        val key = rw to rh
+                        val prev = byRes[key]
+                        if (prev == null || (fsize ?: 0L) > (prev.fileSize ?: 0L)) {
+                            byRes[key] = KsStream(rw, rh, repUrl, fallback, text(rep, "qualityLabel"), fsize)
+                        }
+                    }
+                }
+            }
+            val mainUrl = firstKuaishouUrl(photo.optJSONArray("mainMvUrls"))
+            if (mainUrl != null) {
+                val key = (width ?: 0) to (height ?: 0)
+                if (!byRes.containsKey(key)) {
+                    byRes[key] = KsStream(key.first, key.second, mainUrl, null, null, null)
+                }
+            }
+            val sorted = byRes.values.sortedWith(
+                compareByDescending<KsStream> { minOf(it.w, it.h) }
+                    .thenByDescending { maxOf(it.w, it.h) }
+                    .thenByDescending { it.fileSize ?: 0L }
+            )
+            sorted.forEachIndexed { idx, stream ->
+                val id = if (idx == 0) "video:kuaishou-share" else "video:kuaishou-share:${idx + 1}"
+                val resText = if (stream.w > 0 && stream.h > 0) "${stream.w}x${stream.h}" else null
+                val qTag = stream.qualityLabel ?: if (stream.w > 0 && stream.h > 0) "${minOf(stream.w, stream.h)}p" else null
+                specs[id] = LocalOption(
+                    "video",
+                    "mp4",
+                    directUrl = stream.url,
+                    fallbackUrl = stream.fallback,
+                    headers = kuaishouHeaders,
+                )
+                options += optionMap(
+                    id = id,
+                    kind = "video",
+                    label = if (qTag != null) "$qTag · 快手无水印 MP4" else "快手公开视频 · 无水印 MP4",
+                    extension = "mp4",
+                    resolution = resText,
+                    filesize = stream.fileSize,
+                )
+            }
         }
+
+        val coverUrl = firstKuaishouUrl(photo.optJSONArray("coverUrls")) ?: postImageUrls.firstOrNull()
+        val imageUrls = if (postImageUrls.isNotEmpty()) postImageUrls.toList() else listOfNotNull(coverUrl)
         imageUrls.forEachIndexed { index, imageUrl ->
             val isCover = postImageUrls.isEmpty() && imageUrl == coverUrl
             val id = if (isCover) "image:cover" else "image:${index + 1}"
@@ -1098,7 +1258,7 @@ class MainActivity : FlutterActivity() {
                 "image",
                 extension,
                 directUrl = imageUrl,
-                headers = mapOf("User-Agent" to KUAISHOU_MOBILE_USER_AGENT),
+                headers = kuaishouHeaders,
             )
             options += optionMap(
                 id = id,
@@ -1115,7 +1275,7 @@ class MainActivity : FlutterActivity() {
         val title = text(photo, "caption") ?: photoId?.let { "快手作品 $it" } ?: "快手作品"
         resolved[mediaId] = LocalMedia(sourceUrl, title, specs)
         val durationMs = positiveInt(photo, "duration")
-            ?: photo.optJSONObject("ext_params")?.let { positiveInt(it, "sound") }
+            ?: extParams?.let { positiveInt(it, "sound") }
         return mapOf(
             "media_id" to mediaId,
             "source_url" to sourceUrl,
@@ -1129,6 +1289,118 @@ class MainActivity : FlutterActivity() {
         )
     }
 
+    private fun resolveXiaohongshuShare(
+        sourceUrl: String,
+        netscapeCookies: String? = null,
+    ): Map<String, Any?> {
+        val (finalUrl, html) = fetchPublicPage(sourceUrl, PUBLIC_DESKTOP_UA, ::isXiaohongshuUrl)
+        val parsed = Uri.parse(finalUrl)
+        if (
+            parsed.path.orEmpty().contains("/404") ||
+            parsed.query.orEmpty().contains("error_code=300031") ||
+            html.contains("你访问的页面不见了") ||
+            html.contains("当前笔记暂时无法浏览")
+        ) {
+            throw PublicPostUnavailable("小红书未公开返回该笔记；请复制 App 最新分享链接（含 xsec_token），或在设置中导入小红书 Cookie 后重试。")
+        }
+        val marker = Regex("window\\.__INITIAL_STATE__\\s*=\\s*").find(html)
+            ?: error("小红书页面未包含笔记数据")
+        val tail = html.substring(marker.range.last + 1)
+        val scriptEnd = tail.indexOf("</script>")
+        val rawState = (if (scriptEnd >= 0) tail.substring(0, scriptEnd) else tail).trim().removeSuffix(";")
+        val sanitized = rawState.replace(Regex("(?<=[:,\\[\\s])undefined(?=[,\\]\\}\\s])"), "null")
+        val state = JSONObject(sanitized)
+        var note: JSONObject? = null
+        val detailMap = state.optJSONObject("note")?.optJSONObject("noteDetailMap")
+        if (detailMap != null) {
+            val keys = detailMap.keys()
+            while (keys.hasNext()) {
+                val candidate = detailMap.optJSONObject(keys.next())?.optJSONObject("note")
+                if (candidate != null && (candidate.has("video") || candidate.has("imageList") || candidate.has("noteId"))) {
+                    note = candidate
+                    break
+                }
+            }
+        }
+        if (note == null) {
+            note = state.optJSONObject("noteData")?.optJSONObject("data")?.optJSONObject("noteData")
+        }
+        val resolvedNote = note ?: error("小红书页面未返回可用笔记详情")
+        val xhsHeaders = mapOf(
+            "User-Agent" to PUBLIC_DESKTOP_UA,
+            "Referer" to "https://www.xiaohongshu.com/",
+        )
+        val specs = linkedMapOf<String, LocalOption>()
+        val options = mutableListOf<Map<String, Any?>>()
+        fun cleanUrl(raw: String?): String? {
+            val trimmed = raw?.trim()?.replace("\\u002F", "/") ?: return null
+            val https = when {
+                trimmed.startsWith("//") -> "https:$trimmed"
+                trimmed.startsWith("http://") -> "https://${trimmed.removePrefix("http://")}"
+                else -> trimmed
+            }
+            return https.takeIf { it.startsWith("https://") }
+        }
+        val video = resolvedNote.optJSONObject("video")
+        val streams = video?.optJSONObject("media")?.optJSONObject("stream")
+        var videoCount = 0
+        val originKey = video?.optJSONObject("consumer")?.let { text(it, "originVideoKey") }?.trimStart('/')
+        if (originKey != null) {
+            val originUrl = "https://sns-video-bd.xhscdn.com/$originKey"
+            specs["video:xhs"] = LocalOption("video", "mp4", directUrl = originUrl, headers = xhsHeaders)
+            options += optionMap("video:xhs", "video", "原画 · 小红书无水印 MP4", "mp4")
+            videoCount++
+        }
+        for (codec in listOf("h264", "h265", "av1")) {
+            val arr = streams?.optJSONArray(codec) ?: continue
+            for (i in 0 until arr.length()) {
+                val st = arr.optJSONObject(i) ?: continue
+                val master = cleanUrl(text(st, "masterUrl")) ?: continue
+                val id = if (videoCount == 0) "video:xhs" else "video:xhs:${videoCount + 1}"
+                val w = positiveInt(st, "width")
+                val h = positiveInt(st, "height")
+                val size = st.optLong("size", 0L).takeIf { it > 0L }
+                val res = if (w != null && h != null) "${w}×$h" else null
+                val qTag = if (w != null && h != null) "${minOf(w, h)}p" else "原画"
+                specs[id] = LocalOption("video", "mp4", directUrl = master, headers = xhsHeaders)
+                options += optionMap(id, "video", "$qTag · 小红书无水印 MP4 · ${codec.uppercase()}", "mp4", resolution = res, filesize = size)
+                videoCount++
+            }
+        }
+        val imageList = resolvedNote.optJSONArray("imageList")
+        var coverUrl: String? = null
+        if (imageList != null) {
+            for (index in 0 until minOf(imageList.length(), 40)) {
+                val img = imageList.optJSONObject(index) ?: continue
+                val imgUrl = cleanUrl(text(img, "urlDefault"))
+                    ?: cleanUrl(text(img, "urlPre"))
+                    ?: cleanUrl(text(img, "url"))
+                if (imgUrl != null) {
+                    if (coverUrl == null) coverUrl = imgUrl
+                    val isVideoCover = videoCount > 0 && imageList.length() == 1
+                    val id = if (isVideoCover) "image:cover" else "image:${index + 1}"
+                    val ext = extensionFromUrl(imgUrl, "jpg")
+                    specs[id] = LocalOption("image", ext, directUrl = imgUrl, headers = xhsHeaders)
+                    options += optionMap(id, "image", if (isVideoCover) "最高质量封面" else "图片 ${index + 1}", ext, previewUrl = imgUrl)
+                }
+            }
+        }
+        require(options.isNotEmpty()) { "小红书页面没有返回可下载的视频或图片" }
+        val mediaId = UUID.randomUUID().toString()
+        val title = text(resolvedNote, "title") ?: text(resolvedNote, "desc") ?: "小红书笔记"
+        resolved[mediaId] = LocalMedia(finalUrl, title, specs, netscapeCookies = netscapeCookies)
+        return mapOf(
+            "media_id" to mediaId,
+            "source_url" to finalUrl,
+            "title" to title.take(200),
+            "creator" to resolvedNote.optJSONObject("user")?.let { text(it, "nickname") },
+            "platform" to "Xiaohongshu",
+            "thumbnail_url" to coverUrl,
+            "options" to options,
+            "warnings" to listOf("媒体来自小红书公开笔记页（无水印优先）。"),
+        )
+    }
+
     private fun douyinVideoId(value: String): String? {
         Regex("/(?:video|note|slides)/(\\d{10,})(?:/|$)").find(Uri.parse(value).path.orEmpty())?.let { return it.groupValues[1] }
         val uri = runCatching { Uri.parse(value) }.getOrNull() ?: return null
@@ -1138,7 +1410,7 @@ class MainActivity : FlutterActivity() {
         return null
     }
 
-    private class PublicPostUnavailable : RuntimeException("抖音未公开返回该作品。")
+    private class PublicPostUnavailable(message: String = "抖音未公开返回该作品。") : RuntimeException(message)
 
     private fun fetchPublicPage(url: String, ua: String, allowed: (String) -> Boolean): Pair<String, String> {
         var current = url
@@ -1172,7 +1444,9 @@ class MainActivity : FlutterActivity() {
         val videoId = douyinVideoId(pageUrl) ?: error("无法从抖音链接识别作品 ID")
         val route = if (Regex("/(?:note|slides)/").containsMatchIn(Uri.parse(pageUrl).path.orEmpty())) "slides" else "video"
         val html = shortHtml.ifEmpty {
-            fetchPublicPage("https://www.iesdouyin.com/share/$route/$videoId/", DOUYIN_MOBILE_USER_AGENT, ::isDouyinUrl).second
+            runCatching {
+                fetchPublicPage("https://www.iesdouyin.com/share/$route/$videoId/", DOUYIN_MOBILE_USER_AGENT, ::isDouyinUrl).second
+            }.getOrDefault("")
         }
         val detail = PublicPostPages.douyinDetail(html, videoId) ?: run {
             val api = "https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?aweme_ids=%5B$videoId%5D" +
@@ -1184,57 +1458,152 @@ class MainActivity : FlutterActivity() {
         } ?: error("抖音公开分享页未提供该作品，可检查链接或在原站确认可见性")
         val status = detail.optJSONObject("status")
         if (listOf("is_private", "is_delete", "is_prohibited", "self_see").any { status?.optBoolean(it) == true }) throw PublicPostUnavailable()
-        val control = detail.optJSONObject("video_control")
-        val failure = control?.optJSONObject("download_info")?.optJSONObject("fail_info")
         val canonical = PublicPostPages.douyinCanonical(detail, videoId, route)
         val images = PublicPostPages.douyinImages(detail)
         val previews = PublicPostPages.douyinPreviews(images)
-        if (detail.optBoolean("prevent_download") || control?.opt("allow_download") == false || !failure?.optString("reason").isNullOrBlank() || (failure?.optInt("code") ?: 0) != 0) {
-            val reason = failure?.optString("msg").orEmpty().substringBefore("，链接已复制").ifBlank { "该公开作品已被设置为不允许保存。" }
-            return mapOf(
-                "media_id" to UUID.randomUUID().toString(), "source_url" to canonical, "platform" to "Douyin",
-                "preview_image_urls" to previews,
-                "title" to (text(detail, "desc") ?: "抖音作品 $videoId"), "creator" to detail.optJSONObject("author")?.let { text(it, "nickname") },
-                "duration_seconds" to null, "thumbnail_url" to null, "options" to emptyList<Any>(), "warnings" to listOf(reason),
-            )
-        }
         val video = detail.optJSONObject("video") ?: JSONObject()
         val specs = linkedMapOf<String, LocalOption>()
         val options = mutableListOf<Map<String, Any?>>()
+        val douyinHeaders = mapOf("User-Agent" to DOUYIN_MOBILE_USER_AGENT)
         val imageCount = images?.length() ?: 0
-        val originalPlayUrl = firstHttpUrl(video.optJSONObject("play_addr")?.optJSONArray("url_list"))
-        val downloadUrl = firstHttpUrl(video.optJSONObject("download_addr")?.optJSONArray("url_list"))
-        val playUrl = downloadUrl ?: originalPlayUrl?.let(MediaUrlNormalizer::normalizeDouyinPlayUrl)
-        val width = positiveInt(video, "width")
-        val height = positiveInt(video, "height")
-        if (!canonical.contains("/note/") && MediaUrlNormalizer.shouldExposeDouyinVideo(playUrl, imageCount)) {
-            val publicPlayUrl = requireNotNull(playUrl)
-            val resolution = Uri.parse(publicPlayUrl).getQueryParameter("ratio")
-                ?: if (width != null && height != null) "${width}x$height" else null
-            val id = "video:douyin-share"
-            specs[id] = LocalOption(
-                "video",
-                "mp4",
-                directUrl = publicPlayUrl,
-                fallbackUrl = originalPlayUrl?.takeIf { it != publicPlayUrl },
-                headers = mapOf("User-Agent" to DOUYIN_MOBILE_USER_AGENT),
+        val defaultWidth = positiveInt(video, "width")
+        val defaultHeight = positiveInt(video, "height")
+
+        fun cleanPlayUrl(addr: JSONObject?): Pair<String?, String?> {
+            val list = addr?.optJSONArray("url_list") ?: return null to null
+            val urls = (0 until list.length()).mapNotNull { i ->
+                list.optString(i).trim().takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            }
+            val clean = urls.firstOrNull { !it.contains("/playwm/") && !it.contains("watermark=1") }
+            if (clean != null) return clean to urls.firstOrNull { it != clean }
+            val first = urls.firstOrNull() ?: return null to null
+            return MediaUrlNormalizer.normalizeDouyinPlayUrl(first) to first
+        }
+
+        if (!canonical.contains("/note/") && imageCount == 0) {
+            data class DyStream(
+                val w: Int?,
+                val h: Int?,
+                val isH265: Boolean,
+                val fps: Double?,
+                val bitRate: Int?,
+                val dataSize: Long?,
+                val url: String,
+                val fallback: String?,
             )
+            val byKey = linkedMapOf<Triple<Int?, Int?, Boolean>, DyStream>()
+            fun addStream(stream: DyStream) {
+                val key = Triple(stream.w, stream.h, stream.isH265)
+                val prev = byKey[key]
+                if (prev == null || (stream.dataSize ?: 0L) > (prev.dataSize ?: 0L)) {
+                    byKey[key] = stream
+                }
+            }
+            val bitRates = video.optJSONArray("bit_rate")
+            if (bitRates != null) {
+                for (i in 0 until bitRates.length()) {
+                    val br = bitRates.optJSONObject(i) ?: continue
+                    val pa = br.optJSONObject("play_addr") ?: continue
+                    val (u, fb) = cleanPlayUrl(pa)
+                    if (u != null) {
+                        addStream(
+                            DyStream(
+                                w = positiveInt(pa, "width") ?: defaultWidth,
+                                h = positiveInt(pa, "height") ?: defaultHeight,
+                                isH265 = br.optInt("is_h265", 0) != 0,
+                                fps = br.optDouble("FPS", 0.0).takeIf { it > 0.0 },
+                                bitRate = positiveInt(br, "bit_rate"),
+                                dataSize = pa.optLong("data_size", 0L).takeIf { it > 0L },
+                                url = u,
+                                fallback = fb,
+                            ),
+                        )
+                    }
+                }
+            }
+            for (addrKey in listOf("play_addr", "play_addr_h264")) {
+                val pa = video.optJSONObject(addrKey) ?: continue
+                val (u, fb) = cleanPlayUrl(pa)
+                if (u != null) {
+                    addStream(
+                        DyStream(
+                            w = positiveInt(pa, "width") ?: defaultWidth,
+                            h = positiveInt(pa, "height") ?: defaultHeight,
+                            isH265 = false,
+                            fps = null,
+                            bitRate = null,
+                            dataSize = pa.optLong("data_size", 0L).takeIf { it > 0L },
+                            url = u,
+                            fallback = fb,
+                        ),
+                    )
+                }
+            }
+            if (byKey.isEmpty()) {
+                val (u, fb) = cleanPlayUrl(video.optJSONObject("download_addr"))
+                if (u != null) {
+                    addStream(DyStream(defaultWidth, defaultHeight, false, null, null, null, u, fb))
+                }
+            }
+            val sorted = byKey.values.sortedWith(
+                compareByDescending<DyStream> { if (it.w != null && it.h != null) minOf(it.w, it.h) else 0 }
+                    .thenByDescending { if (it.w != null && it.h != null) maxOf(it.w, it.h) else 0 }
+                    .thenByDescending { if (it.isH265) 0 else 1 }
+                    .thenByDescending { it.dataSize ?: 0L }
+                    .thenByDescending { it.bitRate ?: 0 }
+            )
+            sorted.take(8).forEachIndexed { idx, stream ->
+                val id = if (idx == 0) "video:douyin-share" else "video:douyin-share:${idx + 1}"
+                val ratioParam = Uri.parse(stream.url).getQueryParameter("ratio")
+                val resolution = ratioParam ?: if (stream.w != null && stream.h != null) "${stream.w}×${stream.h}" else null
+                val qualityTag = if (stream.w != null && stream.h != null) "${minOf(stream.w, stream.h)}p" else ratioParam
+                val codecTag = if (stream.isH265) "H.265" else "H.264"
+                val label = listOfNotNull(qualityTag, "无水印 MP4", codecTag).joinToString(" · ")
+                specs[id] = LocalOption(
+                    "video",
+                    "mp4",
+                    directUrl = stream.url,
+                    fallbackUrl = stream.fallback?.takeIf { it != stream.url },
+                    headers = douyinHeaders,
+                )
+                options += optionMap(
+                    id = id,
+                    kind = "video",
+                    label = label,
+                    extension = "mp4",
+                    resolution = resolution,
+                    bitrate = stream.bitRate?.div(1000),
+                    fps = stream.fps,
+                    filesize = stream.dataSize,
+                )
+            }
+        }
+        val music = detail.optJSONObject("music")
+        val musicUrl = firstHttpUrl(music?.optJSONObject("play_url")?.optJSONArray("url_list"))
+            ?: if (canonical.contains("/note/") || imageCount > 0) {
+                firstHttpUrl(video.optJSONObject("play_addr")?.optJSONArray("url_list"))
+                    ?.takeIf { Uri.parse(it).path.orEmpty().lowercase().endsWith(".mp3") }
+            } else null
+        if (musicUrl != null) {
+            val audioExt = extensionFromUrl(musicUrl, "mp3").takeIf { it in AUDIO_EXTENSIONS } ?: "mp3"
+            val musicTitle = music?.let { text(it, "title") }?.take(24)
+            specs["audio:douyin-music"] = LocalOption("audio", audioExt, directUrl = musicUrl, headers = douyinHeaders)
             options += optionMap(
-                id = id,
-                kind = "video",
-                label = "抖音公开视频 · MP4",
-                extension = "mp4",
-                resolution = resolution,
+                id = "audio:douyin-music",
+                kind = "audio",
+                label = if (musicTitle != null) "原声音乐 · $musicTitle (${audioExt.uppercase()})" else "原声音乐 · ${audioExt.uppercase()}",
+                extension = audioExt,
             )
         }
-        val coverUrl = firstHttpUrl(video.optJSONObject("cover")?.optJSONArray("url_list"))
-        if (coverUrl != null && !canonical.contains("/note/") && playUrl != null) {
+        val coverUrl = firstHttpUrl(video.optJSONObject("origin_cover")?.optJSONArray("url_list"))
+            ?: firstHttpUrl(video.optJSONObject("cover")?.optJSONArray("url_list"))
+        if (coverUrl != null && !canonical.contains("/note/") && specs.isNotEmpty() && imageCount == 0) {
             val extension = extensionFromUrl(coverUrl, "jpg")
             specs["image:cover"] = LocalOption(
                 "image",
                 extension,
                 directUrl = coverUrl,
-                headers = mapOf("User-Agent" to DOUYIN_MOBILE_USER_AGENT),
+                headers = douyinHeaders,
             )
             options += optionMap(
                 id = "image:cover",
@@ -1256,7 +1625,7 @@ class MainActivity : FlutterActivity() {
                     "image",
                     extension,
                     directUrl = imageUrl,
-                    headers = mapOf("User-Agent" to DOUYIN_MOBILE_USER_AGENT),
+                    headers = douyinHeaders,
                 )
                 options += optionMap(
                     id,
@@ -1265,6 +1634,12 @@ class MainActivity : FlutterActivity() {
                     extension,
                     previewUrl = imageUrl,
                 )
+                val (liveUrl, liveFallback) = cleanPlayUrl(image.optJSONObject("video")?.optJSONObject("play_addr"))
+                if (liveUrl != null && !Uri.parse(liveUrl).path.orEmpty().lowercase().endsWith(".mp3")) {
+                    val liveId = "video:live:${index + 1}"
+                    specs[liveId] = LocalOption("video", "mp4", directUrl = liveUrl, fallbackUrl = liveFallback, headers = douyinHeaders)
+                    options += optionMap(liveId, "video", "实况视频 ${index + 1} · 无水印 MP4", "mp4")
+                }
             }
         }
         require(options.isNotEmpty()) { "匿名分享页没有返回视频或图片地址" }
@@ -1284,14 +1659,9 @@ class MainActivity : FlutterActivity() {
             "platform" to "Douyin",
             "preview_image_urls" to previews,
             "duration_seconds" to positiveInt(video, "duration")?.div(1000),
-            "thumbnail_url" to coverUrl,
+            "thumbnail_url" to (coverUrl ?: previews.firstOrNull()),
             "options" to options,
-            "warnings" to listOfNotNull(
-                "已从抖音公开分享数据提取，未发送登录 Cookie。",
-                originalPlayUrl?.takeIf { it != playUrl && imageCount == 0 }?.let {
-                    "优先使用原站下载地址，失败时尝试备用媒体源。"
-                },
-            ),
+            "warnings" to listOf("已从抖音公开分享数据提取（无水印高清优先）。"),
         )
     }
 
@@ -1550,7 +1920,7 @@ class MainActivity : FlutterActivity() {
                 .addOption("--audio-quality", option.audioQuality ?: "0")
         }
         engineLock.read {
-            withResolverCookieFile(media.bilibiliCookie, media.douyinCookie) { cookieFile ->
+            withResolverCookieFile(media.bilibiliCookie, media.douyinCookie, media.netscapeCookies) { cookieFile ->
                 cookieFile?.let { request.addOption("--cookies", it.absolutePath) }
                 YoutubeDL.getInstance().execute(request, processId) { progress, eta, line ->
                     val metrics = parseYtDlpProgress(line, progress.toDouble())
@@ -2093,6 +2463,7 @@ class MainActivity : FlutterActivity() {
         val options: Map<String, LocalOption>,
         val bilibiliCookie: String? = null,
         val douyinCookie: String? = null,
+        val netscapeCookies: String? = null,
     )
 
     private data class CachedResolution(
@@ -2159,6 +2530,20 @@ class MainActivity : FlutterActivity() {
         private const val KUAISHOU_MOBILE_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 13; Pixel 7 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         private val KUAISHOU_HOSTS = setOf("kuaishou.com", "chenzhongtech.com", "gifshow.com")
+        private val NETSCAPE_COMPANION_GROUPS = listOf(
+            setOf("youtube.com", "youtu.be", "google.com"),
+            setOf("bilibili.com", "b23.tv"),
+            setOf("douyin.com", "iesdouyin.com"),
+            setOf("xiaohongshu.com", "xhslink.com"),
+            setOf("kuaishou.com", "chenzhongtech.com", "gifshow.com"),
+            setOf("x.com", "twitter.com"),
+            setOf("weibo.com", "weibo.cn"),
+            setOf("tiktok.com"),
+            setOf("instagram.com"),
+            setOf("facebook.com", "fb.watch"),
+            setOf("vimeo.com"),
+            setOf("reddit.com", "redd.it"),
+        )
         private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "avif", "gif")
         private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "aac", "ogg", "opus", "wav", "flac")
         private val BILIBILI_COOKIE_NAMES = setOf(

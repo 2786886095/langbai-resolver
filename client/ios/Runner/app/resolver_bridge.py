@@ -225,6 +225,99 @@ def _temporary_douyin_cookie_file(cookie_header: str | None):
             os.unlink(path)
 
 
+_NETSCAPE_COMPANION_GROUPS = (
+    ("youtube.com", "youtu.be", "google.com"),
+    ("bilibili.com", "b23.tv"),
+    ("douyin.com", "iesdouyin.com"),
+    ("xiaohongshu.com", "xhslink.com"),
+    ("kuaishou.com", "chenzhongtech.com", "gifshow.com"),
+    ("x.com", "twitter.com"),
+    ("weibo.com", "weibo.cn"),
+    ("tiktok.com",),
+    ("instagram.com",),
+    ("facebook.com", "fb.watch"),
+    ("vimeo.com",),
+    ("reddit.com", "redd.it"),
+)
+
+
+def _clean_netscape_cookies(value: object, url: str) -> str | None:
+    raw = _text(value)
+    if not raw:
+        return None
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if not host:
+        return None
+    allowed = next(
+        (
+            group
+            for group in _NETSCAPE_COMPANION_GROUPS
+            if any(host == d or host.endswith(f".{d}") for d in group)
+        ),
+        tuple(
+            {host, ".".join(host.split(".")[-2:])}
+            if len(host.split(".")) >= 2
+            else {host}
+        ),
+    )
+    kept = ["# Netscape HTTP Cookie File"]
+    total = len(kept[0])
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        http_only = False
+        if line.startswith("#HttpOnly_"):
+            http_only = True
+            line = line[len("#HttpOnly_") :]
+        elif line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if len(fields) != 7:
+            continue
+        domain = fields[0].strip().lower()
+        name = fields[5].strip()
+        content = fields[6].strip()
+        if (
+            not domain
+            or not _SAFE_COOKIE_NAME_RE.fullmatch(name)
+            or not content
+            or len(content) > 4096
+            or "\r" in content
+            or "\n" in content
+        ):
+            continue
+        bare = domain.lstrip(".")
+        if not any(bare == a or bare.endswith(f".{a}") for a in allowed):
+            continue
+        flag = "TRUE" if fields[1].strip().upper() == "TRUE" else "FALSE"
+        path = fields[2].strip() if fields[2].strip().startswith("/") else "/"
+        secure = "TRUE" if fields[3].strip().upper() == "TRUE" else "FALSE"
+        expires = fields[4].strip() if fields[4].strip().isdigit() else "0"
+        prefix = "#HttpOnly_" if http_only else ""
+        formatted = f"{prefix}{domain}\t{flag}\t{path}\t{secure}\t{expires}\t{name}\t{content}"
+        if total + len(formatted) + 1 > 200_000:
+            break
+        kept.append(formatted)
+        total += len(formatted) + 1
+    return "\n".join(kept) + "\n" if len(kept) > 1 else None
+
+
+@contextlib.contextmanager
+def _temporary_netscape_cookie_file(cookie_text: str | None):
+    if not cookie_text:
+        yield None
+        return
+    descriptor, path = tempfile.mkstemp(prefix="langbai-cookies-", suffix=".txt")
+    os.close(descriptor)
+    try:
+        Path(path).write_text(cookie_text, encoding="utf-8")
+        yield path
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+
+
 def _integer(value: object) -> int | None:
     try:
         result = int(float(value))
@@ -508,20 +601,56 @@ def _resolve_kuaishou_share(url: str) -> dict[str, Any]:
     options: list[dict[str, object]] = []
     width = _integer(photo.get("width"))
     height = _integer(photo.get("height"))
+    video_streams: dict[tuple[int, int], tuple[str, str | None, str | None, int | None]] = {}
+    manifest = photo.get("manifest") if isinstance(photo.get("manifest"), dict) else {}
+    for aset in manifest.get("adaptationSet") or []:
+        if not isinstance(aset, dict):
+            continue
+        for rep in aset.get("representation") or []:
+            if not isinstance(rep, dict):
+                continue
+            rep_url = _text(rep.get("url"))
+            if not rep_url or not rep_url.startswith(("http://", "https://")):
+                continue
+            rep_path = urllib.parse.urlparse(rep_url).path.lower()
+            if rep_path.endswith(".m3u8") or "/video-hls/" in rep_path or "/hls-ts/" in rep_path:
+                continue
+            rw = _integer(rep.get("width")) or width or 0
+            rh = _integer(rep.get("height")) or height or 0
+            rsize = _integer(rep.get("fileSize"))
+            fallback = _first_http_url(rep.get("backupUrl"))
+            key = (rw, rh)
+            prev = video_streams.get(key)
+            if prev is None or (rsize or 0) > (prev[3] or 0):
+                video_streams[key] = (rep_url, fallback, _text(rep.get("qualityLabel")), rsize)
     play_url = _first_kuaishou_url(photo.get("mainMvUrls"))
     if play_url:
-        specs["video:kuaishou-share"] = {
+        key = (width or 0, height or 0)
+        if key not in video_streams:
+            video_streams[key] = (play_url, None, None, None)
+    for idx, ((sw, sh), (primary, fb, qlabel, fsize)) in enumerate(
+        sorted(
+            video_streams.items(),
+            key=lambda kv: (min(kv[0][0], kv[0][1]), max(kv[0][0], kv[0][1]), kv[1][3] or 0),
+            reverse=True,
+        )
+    ):
+        option_id = "video:kuaishou-share" if idx == 0 else f"video:kuaishou-share:{idx + 1}"
+        qtag = qlabel or (f"{min(sw, sh)}p" if sw and sh else None)
+        specs[option_id] = {
             "kind": "video",
-            "direct_url": play_url,
+            "direct_url": primary,
+            "fallback_url": fb,
             "extension": "mp4",
         }
         options.append(
             _option(
-                "video:kuaishou-share",
+                option_id,
                 "video",
-                "快手公开视频 · MP4",
+                f"{qtag} · 快手无水印 MP4" if qtag else "快手公开视频 · 无水印 MP4",
                 "mp4",
-                resolution=f"{width}×{height}" if width and height else None,
+                resolution=f"{sw}×{sh}" if sw and sh else None,
+                filesize=fsize,
             )
         )
 
@@ -731,61 +860,185 @@ def _resolve_douyin_share(
             ):
                 previews.append(candidate)
                 break
-    control = item.get("video_control") or {}
-    failure = (control.get("download_info") or {}).get("fail_info") or {}
-    if item.get("prevent_download") is True or control.get("allow_download") is False or failure.get("reason") or failure.get("code"):
-        return {
-            "media_id": uuid.uuid4().hex, "source_url": canonical, "platform": "Douyin",
-            "title": _text(item.get("desc")) or f"抖音作品 {video_id}",
-            "creator": _text((item.get("author") or {}).get("nickname")),
-            "duration_seconds": None, "thumbnail_url": None, "options": [], "preview_image_urls": previews,
-            "warnings": [(_text(failure.get("msg")) or "").partition("，链接已复制")[0] or "该公开作品已被设置为不允许保存。"],
-        }
-
     specs: dict[str, dict[str, Any]] = {}
     options: list[dict[str, object]] = []
     video = item.get("video") if isinstance(item.get("video"), dict) else {}
-    original_play_url = _first_http_url((video.get("play_addr") or {}).get("url_list"))
-    download_url = _first_http_url((video.get("download_addr") or {}).get("url_list"))
-    play_url = download_url or (
-        normalize_douyin_play_url(original_play_url) if original_play_url else None
-    )
-    width = _integer(video.get("width"))
-    height = _integer(video.get("height"))
-    if not gallery and should_expose_douyin_video(play_url, len(images)):
-        resolution = (
-            urllib.parse.parse_qs(urllib.parse.urlparse(play_url).query).get(
-                "ratio", [None]
-            )[0]
-        ) or (f"{width}×{height}" if width and height else None)
-        specs["video:douyin-share"] = {
-            "kind": "video",
-            "direct_url": play_url,
-            "fallback_url": (
-                original_play_url if original_play_url != play_url else None
+    default_width = _integer(video.get("width"))
+    default_height = _integer(video.get("height"))
+
+    def _clean_play_urls(addr: object) -> tuple[str | None, str | None]:
+        if not isinstance(addr, dict):
+            return None, None
+        urls = [
+            str(u)
+            for u in (addr.get("url_list") or [])
+            if str(u).startswith(("http://", "https://"))
+        ]
+        if not urls:
+            return None, None
+        clean = next(
+            (u for u in urls if "/playwm/" not in u and "watermark=1" not in u),
+            None,
+        )
+        if clean:
+            fallback = next((u for u in urls if u != clean), None)
+            return clean, fallback
+        first = urls[0]
+        normalized = normalize_douyin_play_url(first)
+        return normalized, (first if normalized != first else None)
+
+    if not gallery:
+        raw_streams: list[dict[str, Any]] = []
+        for br in video.get("bit_rate") or []:
+            if not isinstance(br, dict):
+                continue
+            pa = br.get("play_addr")
+            primary, fallback = _clean_play_urls(pa)
+            if not primary:
+                continue
+            raw_streams.append(
+                {
+                    "url": primary,
+                    "fallback": fallback,
+                    "width": (_integer(pa.get("width")) if isinstance(pa, dict) else None) or default_width,
+                    "height": (_integer(pa.get("height")) if isinstance(pa, dict) else None) or default_height,
+                    "is_h265": bool(br.get("is_h265")),
+                    "fps": _number(br.get("FPS") or br.get("fps")),
+                    "bit_rate": _integer(br.get("bit_rate")),
+                    "data_size": _integer(pa.get("data_size")) if isinstance(pa, dict) else None,
+                }
+            )
+        for addr_key in ("play_addr", "play_addr_h264"):
+            pa = video.get(addr_key)
+            primary, fallback = _clean_play_urls(pa)
+            if not primary:
+                continue
+            raw_streams.append(
+                {
+                    "url": primary,
+                    "fallback": fallback,
+                    "width": (_integer(pa.get("width")) if isinstance(pa, dict) else None) or default_width,
+                    "height": (_integer(pa.get("height")) if isinstance(pa, dict) else None) or default_height,
+                    "is_h265": False,
+                    "fps": None,
+                    "bit_rate": None,
+                    "data_size": _integer(pa.get("data_size")) if isinstance(pa, dict) else None,
+                }
+            )
+        if not raw_streams:
+            dl_url, dl_fb = _clean_play_urls(video.get("download_addr"))
+            if dl_url:
+                raw_streams.append(
+                    {
+                        "url": dl_url,
+                        "fallback": dl_fb,
+                        "width": default_width,
+                        "height": default_height,
+                        "is_h265": False,
+                        "fps": None,
+                        "bit_rate": None,
+                        "data_size": None,
+                    }
+                )
+        deduped: dict[tuple[int | None, int | None, bool], dict[str, Any]] = {}
+        for st in raw_streams:
+            key = (st["width"], st["height"], st["is_h265"])
+            prev = deduped.get(key)
+            if prev is None or (st["data_size"] or 0) > (prev["data_size"] or 0):
+                deduped[key] = st
+        sorted_streams = sorted(
+            deduped.values(),
+            key=lambda s: (
+                min(s["width"], s["height"]) if s["width"] and s["height"] else 0,
+                max(s["width"], s["height"]) if s["width"] and s["height"] else 0,
+                0 if s["is_h265"] else 1,
+                s["data_size"] or 0,
+                s["bit_rate"] or 0,
             ),
-            "extension": "mp4",
+            reverse=True,
+        )
+        for idx, st in enumerate(sorted_streams[:8]):
+            play_url = st["url"]
+            if not should_expose_douyin_video(play_url, len(images)):
+                continue
+            sw, sh = st["width"], st["height"]
+            ratio_param = urllib.parse.parse_qs(urllib.parse.urlparse(play_url).query).get("ratio", [None])[0]
+            resolution = ratio_param or (f"{sw}×{sh}" if sw and sh else None)
+            qtag = f"{min(sw, sh)}p" if sw and sh else ratio_param
+            codec_tag = "H.265" if st["is_h265"] else "H.264"
+            label = " · ".join(p for p in (qtag, "无水印 MP4", codec_tag) if p)
+            option_id = "video:douyin-share" if idx == 0 else f"video:douyin-share:{idx + 1}"
+            specs[option_id] = {
+                "kind": "video",
+                "direct_url": play_url,
+                "fallback_url": st["fallback"] if st["fallback"] != play_url else None,
+                "extension": "mp4",
+            }
+            options.append(
+                _option(
+                    option_id,
+                    "video",
+                    label,
+                    "mp4",
+                    resolution=resolution,
+                    bitrate=(st["bit_rate"] // 1000 if st["bit_rate"] else None),
+                    fps=st["fps"],
+                    filesize=st["data_size"],
+                )
+            )
+
+    music = item.get("music") if isinstance(item.get("music"), dict) else {}
+    music_url = _first_http_url((music.get("play_url") or {}).get("url_list"))
+    if not music_url and gallery:
+        candidate_audio = _first_http_url((video.get("play_addr") or {}).get("url_list"))
+        if candidate_audio and urllib.parse.urlparse(candidate_audio).path.lower().endswith((".mp3", ".m4a", ".aac")):
+            music_url = candidate_audio
+    if music_url:
+        audio_ext = Path(urllib.parse.urlparse(music_url).path).suffix.lstrip(".").lower()
+        if audio_ext not in _AUDIO_EXTENSIONS:
+            audio_ext = "mp3"
+        music_title = _text(music.get("title"))
+        specs["audio:douyin-music"] = {
+            "kind": "audio",
+            "direct_url": music_url,
+            "extension": audio_ext,
         }
         options.append(
             _option(
-                "video:douyin-share",
-                "video",
-                "抖音公开视频 · MP4",
-                "mp4",
-                resolution=resolution,
+                "audio:douyin-music",
+                "audio",
+                f"原声音乐 · {music_title[:24]} ({audio_ext.upper()})" if music_title else f"原声音乐 · {audio_ext.upper()}",
+                audio_ext,
             )
         )
 
-    cover_url = _first_http_url((video.get("cover") or {}).get("url_list"))
+    cover_url = _first_http_url((video.get("origin_cover") or {}).get("url_list")) or _first_http_url(
+        (video.get("cover") or {}).get("url_list")
+    )
     image_sources: list[tuple[str, str]] = []
-    if cover_url and not gallery and play_url:
+    if cover_url and not gallery and specs:
         image_sources.append(("cover", cover_url))
     for index, image in enumerate(images, start=1):
         image_url = _first_http_url(
             image.get("url_list") or image.get("download_url_list")
         )
         if image_url:
+            cover_url = cover_url or image_url
             image_sources.append((str(index), image_url))
+        img_video = image.get("video")
+        if isinstance(img_video, dict):
+            live_url, live_fb = _clean_play_urls(img_video.get("play_addr"))
+            if live_url and not urllib.parse.urlparse(live_url).path.lower().endswith(".mp3"):
+                live_id = f"video:live:{index}"
+                specs[live_id] = {
+                    "kind": "video",
+                    "direct_url": live_url,
+                    "fallback_url": live_fb,
+                    "extension": "mp4",
+                }
+                options.append(
+                    _option(live_id, "video", f"实况视频 {index} · 无水印 MP4", "mp4")
+                )
     for label, image_url in image_sources:
         extension = (
             Path(urllib.parse.urlparse(image_url).path).suffix.lstrip(".").lower()
@@ -830,16 +1083,9 @@ def _resolve_douyin_share(
         "platform": "Douyin",
         "preview_image_urls": previews,
         "duration_seconds": duration_ms // 1000 if duration_ms else None,
-        "thumbnail_url": cover_url,
+        "thumbnail_url": cover_url or (previews[0] if previews else None),
         "options": options,
-        "warnings": [
-            "已从抖音公开分享数据提取，未发送登录 Cookie。",
-            *(
-                ["优先使用原站下载地址，失败时尝试备用媒体源。"]
-                if original_play_url != play_url and not images
-                else []
-            ),
-        ],
+        "warnings": ["已从抖音公开分享数据提取（无水印高清优先）。"],
     }
 
 
@@ -897,10 +1143,13 @@ def resolve(argument: str) -> str:
 
     url = _normalize_bilibili_url(url)
     bilibili_cookie = _clean_bilibili_cookie(request.get("bilibili_cookie"), url)
+    netscape_cookies = _clean_netscape_cookies(request.get("cookies_txt"), url)
     cookie_context = (
         _temporary_douyin_cookie_file(douyin_cookie)
         if douyin_cookie
         else _temporary_bilibili_cookie_file(bilibili_cookie)
+        if bilibili_cookie
+        else _temporary_netscape_cookie_file(netscape_cookies)
     )
     try:
         with cookie_context as cookie_file:
@@ -1120,6 +1369,7 @@ def resolve(argument: str) -> str:
         "specs": specs,
         "bilibili_cookie": bilibili_cookie,
         "douyin_cookie": douyin_cookie,
+        "netscape_cookies": netscape_cookies,
     }
     if len(_CACHE) > 80:
         _CACHE.pop(next(iter(_CACHE)))
@@ -1282,6 +1532,7 @@ def download(argument: str) -> str:
     before = {path.resolve() for path in output_dir.iterdir() if path.is_file()}
     bilibili_cookie = _text(media.get("bilibili_cookie"))
     douyin_cookie = _text(media.get("douyin_cookie"))
+    netscape_cookies = _text(media.get("netscape_cookies"))
     direct_url = spec.get("direct_url")
     try:
         _check_cancelled(cancel_path)
@@ -1298,6 +1549,8 @@ def download(argument: str) -> str:
                 _temporary_douyin_cookie_file(douyin_cookie)
                 if douyin_cookie
                 else _temporary_bilibili_cookie_file(bilibili_cookie)
+                if bilibili_cookie
+                else _temporary_netscape_cookie_file(netscape_cookies)
             )
             with cookie_context as cookie_file:
                 options = _base_options(cookie_file)

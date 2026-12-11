@@ -1,10 +1,59 @@
 from __future__ import annotations
 
-import os
 import ipaddress
+import os
 import secrets
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
+
+
+def _ensure_ascii_ca_bundle() -> None:
+    """Copy certifi's CA bundle to an ASCII path when installed under non-ASCII directories.
+
+    Windows libcurl / BoringSSL inside curl_cffi fails with curl(77) when CAfile contains
+    non-ASCII characters (for example ``F:\\langbai解析\\backend\\_internal\\certifi\\cacert.pem``).
+    """
+    if os.name != "nt":
+        return
+    try:
+        import certifi
+
+        ca_path = Path(certifi.where())
+        if not ca_path.is_file() or str(ca_path).isascii():
+            return
+        candidates = (
+            os.getenv("LOCALAPPDATA", ""),
+            os.getenv("TEMP", ""),
+            os.getenv("ProgramData", ""),
+            r"C:\ProgramData",
+        )
+        target_dir: Path | None = None
+        for base in candidates:
+            if base and base.isascii():
+                target_dir = Path(base) / "langbai-resolver" / "certs"
+                break
+        if target_dir is None:
+            return
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / "cacert.pem"
+        if not target.is_file() or target.stat().st_size != ca_path.stat().st_size:
+            shutil.copy2(ca_path, target)
+        ascii_path = str(target)
+        os.environ["SSL_CERT_FILE"] = ascii_path
+        os.environ["REQUESTS_CA_BUNDLE"] = ascii_path
+        os.environ["CURL_CA_BUNDLE"] = ascii_path
+        certifi.where = lambda _p=ascii_path: _p  # type: ignore[assignment]
+        import sys
+
+        curl_mod = sys.modules.get("curl_cffi.curl")
+        if curl_mod is not None and hasattr(curl_mod, "DEFAULT_CACERT"):
+            setattr(curl_mod, "DEFAULT_CACERT", ascii_path)
+    except Exception:
+        pass
+
+
+_ensure_ascii_ca_bundle()
 
 
 def _optional_path(name: str) -> Path | None:

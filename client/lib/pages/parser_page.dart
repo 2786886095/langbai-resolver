@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -16,6 +17,7 @@ import '../services/douyin_session_service.dart';
 import '../services/link_detector.dart';
 import '../services/local_media_service.dart';
 import '../services/service_credential_store.dart';
+import '../services/site_cookie_store.dart';
 import '../theme/langbai_theme.dart';
 import 'douyin_login_page.dart';
 
@@ -54,12 +56,14 @@ class _ParserPageState extends State<ParserPage> {
   late final Future<void> _endpointReady;
   late final Future<void> _douyinReady;
   late final Future<void> _bilibiliReady;
+  late final Future<void> _siteCookiesReady;
   MediaInfo? _media;
   MediaOption? _selected;
   AssetKind _kind = AssetKind.video;
   DownloadJob? _job;
   bool _resolving = false;
   bool _saving = false;
+  String? _batchStatus;
   bool _cancelRequested = false;
   bool _savingToDevice = false;
   String? _activeLocalProcessId;
@@ -91,6 +95,13 @@ class _ParserPageState extends State<ParserPage> {
     return host == '127.0.0.1' || host == 'localhost' || host == '::1';
   }
 
+  bool get _siteCookiesAvailable {
+    if (!SiteCookieStore.isSupported) return false;
+    if (_usesLocalParser) return true;
+    final host = Uri.tryParse(_api.baseUrl)?.host.toLowerCase();
+    return host == '127.0.0.1' || host == 'localhost' || host == '::1';
+  }
+
   @override
   void initState() {
     super.initState();
@@ -100,6 +111,15 @@ class _ParserPageState extends State<ParserPage> {
     _endpointReady = _restoreApiUrl();
     _douyinReady = _endpointReady.then((_) => _restoreDouyinSession());
     _bilibiliReady = _endpointReady.then((_) => _restoreBilibiliAccount());
+    _siteCookiesReady = _endpointReady.then((_) async {
+      if (_siteCookiesAvailable) {
+        try {
+          await SiteCookieStore.instance.restore();
+        } on Object {
+          // Optional site cookies remain disabled if secure storage is unavailable.
+        }
+      }
+    });
     _initialize();
   }
 
@@ -327,6 +347,7 @@ class _ParserPageState extends State<ParserPage> {
       await _endpointReady;
       if (_isDouyinUrl(url)) await _douyinReady;
       if (_isBilibiliUrl(url)) await _bilibiliReady;
+      if (_siteCookiesAvailable) await _siteCookiesReady;
       if (!mounted) return;
       if (!_usesLocalParser) {
         final serviceUri = Uri.tryParse(_api.baseUrl);
@@ -347,12 +368,16 @@ class _ParserPageState extends State<ParserPage> {
       var douyinCookie = _douyinLoginAvailable && _isDouyinUrl(url)
           ? DouyinSessionService.instance.cookieHeader
           : null;
+      final cookiesTxt = _siteCookiesAvailable
+          ? SiteCookieStore.instance.cookiesTxt
+          : null;
       MediaInfo media;
       try {
         media = await _loadResolution(
           url,
           bilibiliCookie: bilibiliCookie,
           douyinCookie: douyinCookie,
+          cookiesTxt: cookiesTxt,
         );
       } on ApiException catch (error) {
         if (!_isDouyinUrl(url) ||
@@ -365,6 +390,7 @@ class _ParserPageState extends State<ParserPage> {
           url,
           bilibiliCookie: bilibiliCookie,
           douyinCookie: douyinCookie,
+          cookiesTxt: cookiesTxt,
         );
       } on LocalMediaException catch (error) {
         if (!_isDouyinUrl(url) ||
@@ -377,6 +403,7 @@ class _ParserPageState extends State<ParserPage> {
           url,
           bilibiliCookie: bilibiliCookie,
           douyinCookie: douyinCookie,
+          cookiesTxt: cookiesTxt,
         );
       }
       if (!mounted) return;
@@ -434,12 +461,14 @@ class _ParserPageState extends State<ParserPage> {
     String url, {
     String? bilibiliCookie,
     String? douyinCookie,
+    String? cookiesTxt,
   }) async {
     final cacheKey = [
       _usesLocalParser ? 'local' : _api.baseUrl,
       url,
       bilibiliCookie?.hashCode ?? 0,
       douyinCookie?.hashCode ?? 0,
+      cookiesTxt?.hashCode ?? 0,
     ].join('|');
     final now = DateTime.now();
     final cached = _resolutionCache[cacheKey];
@@ -449,11 +478,13 @@ class _ParserPageState extends State<ParserPage> {
             url,
             bilibiliCookie: bilibiliCookie,
             douyinCookie: douyinCookie,
+            cookiesTxt: cookiesTxt,
           )
         : await _api.resolve(
             url,
             bilibiliCookie: bilibiliCookie,
             douyinCookie: douyinCookie,
+            cookiesTxt: cookiesTxt,
           );
     _resolutionCache[cacheKey] = _CachedResolution(
       media: media,
@@ -463,6 +494,120 @@ class _ParserPageState extends State<ParserPage> {
       _resolutionCache.remove(_resolutionCache.keys.first);
     }
     return media;
+  }
+
+  Future<void> _startBatchImageDownload(List<MediaOption> images) async {
+    final media = _media;
+    if (media == null || images.isEmpty || _saving) return;
+    var destination = _destinationForKind(_taskSaveDestination, AssetKind.image);
+    var batchCustomUri = widget.customSaveDestinationUri;
+    if (!_isMobile && !kIsWeb && destination != SaveDestination.custom) {
+      final selectedDirectory = await getDirectoryPath(confirmButtonText: '保存到此文件夹');
+      if (selectedDirectory == null || selectedDirectory.trim().isEmpty) return;
+      destination = SaveDestination.custom;
+      batchCustomUri = selectedDirectory;
+    }
+    if (destination == SaveDestination.custom &&
+        (batchCustomUri?.trim().isEmpty ?? true)) {
+      setState(() => _error = '自选保存目录不可用，请在设置中重新选择');
+      return;
+    }
+    setState(() {
+      _error = null;
+      _saving = true;
+      _cancelRequested = false;
+      _saveProgress = 0;
+      _deviceTransfer = null;
+      _savingToDevice = false;
+      _batchStatus = '准备保存 ${images.length} 张图片…';
+    });
+    var savedCount = 0;
+    try {
+      for (var index = 0; index < images.length; index++) {
+        if (_cancelRequested) break;
+        final option = images[index];
+        if (mounted) {
+          setState(() {
+            _batchStatus = '正在保存第 ${index + 1} / ${images.length} 张图片…';
+            _saveProgress = index / images.length;
+          });
+        }
+        if (_usesLocalParser) {
+          final jobId = LocalMediaService.instance.createProcessId();
+          _activeLocalProcessId = jobId;
+          await LocalMediaService.instance.download(
+            mediaId: media.mediaId,
+            optionId: option.id,
+            kind: option.kind,
+            destination: destination,
+            processId: jobId,
+            customDestinationUri: batchCustomUri,
+          );
+          savedCount++;
+          continue;
+        }
+        var job = await _api.createJob(media.mediaId, option.id);
+        final deadline = DateTime.now().add(const Duration(minutes: 10));
+        while (job.state == JobState.queued || job.state == JobState.running) {
+          if (_cancelRequested) {
+            await _api.cancelJob(job.id);
+            break;
+          }
+          if (DateTime.now().isAfter(deadline)) {
+            await _api.cancelJob(job.id);
+            throw TimeoutException('批量保存超时');
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+          job = await _api.getJob(job.id);
+          if (!mounted) return;
+        }
+        if (_cancelRequested) break;
+        if (job.state == JobState.failed) {
+          throw ApiException(job.error ?? '图片 ${index + 1} 下载失败');
+        }
+        if (job.state == JobState.cancelled) break;
+        final baseName = job.filename ?? 'image_${index + 1}.${option.extension}';
+        final indexedName = '${index + 1}_$baseName';
+        final result = await saveDownload(
+          _api.fileUri(job.id),
+          indexedName,
+          (progress) {
+            if (mounted) {
+              setState(
+                () => _saveProgress = (index + progress) / images.length,
+              );
+            }
+          },
+          destination: destination,
+          customDestinationUri: batchCustomUri,
+          mediaType: option.kind.name,
+          headers: _api.downloadHeaders,
+          isCancelled: () => _cancelRequested,
+        );
+        if (result.cancelled) break;
+        savedCount++;
+      }
+      if (!mounted) return;
+      final summary = _cancelRequested
+          ? '已取消批量保存（已保存 $savedCount / ${images.length} 张）'
+          : '已全部保存 $savedCount 张图片${batchCustomUri != null && !_isMobile ? '至 $batchCustomUri' : ''}';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(summary)));
+    } on ApiException catch (error) {
+      if (mounted) setState(() => _error = error.message);
+    } on LocalMediaException catch (error) {
+      if (mounted) setState(() => _error = error.message);
+    } on Object catch (error) {
+      if (mounted) setState(() => _error = '批量保存失败：$error');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _savingToDevice = false;
+          _activeLocalProcessId = null;
+          _batchStatus = null;
+        });
+      }
+    }
   }
 
   Future<void> _startDownload() async {
@@ -1247,7 +1392,7 @@ class _ParserPageState extends State<ParserPage> {
           children: [
             LayoutBuilder(
               builder: (context, constraints) {
-                if (_kind == AssetKind.video) {
+                if (_kind == AssetKind.video && media.thumbnailUrl == null) {
                   return _MediaDetails(media: media);
                 }
                 final narrow = constraints.maxWidth < 700;
@@ -1385,7 +1530,18 @@ class _ParserPageState extends State<ParserPage> {
                 ),
               ),
             ],
-            if (_job != null || _saving) ...[
+            if (_batchStatus != null) ...[
+              const SizedBox(height: 8),
+              LinearProgressIndicator(
+                value: _saveProgress > 0 ? _saveProgress : null,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                _batchStatus!,
+                style: TextStyle(color: context.palette.textMuted, fontSize: 12),
+              ),
+            ] else if (_job != null || _saving) ...[
               const SizedBox(height: 8),
               _ProgressPanel(
                 job: _job,
@@ -1408,7 +1564,7 @@ class _ParserPageState extends State<ParserPage> {
                     : const Icon(Icons.download_rounded),
                 label: Text(
                   _saving
-                      ? '正在准备文件…'
+                      ? (_batchStatus ?? '正在准备文件…')
                       : switch (_selected?.kind) {
                           AssetKind.video => '保存视频到本地',
                           AssetKind.audio => '保存音频到本地',
@@ -1419,6 +1575,24 @@ class _ParserPageState extends State<ParserPage> {
                 ),
               ),
             ),
+            if (_kind == AssetKind.image &&
+                options.where((o) => !_isCover(o)).length >= 2) ...[
+              const SizedBox(height: 10),
+              SizedBox(
+                height: 48,
+                child: OutlinedButton.icon(
+                  onPressed: _saving
+                      ? null
+                      : () => _startBatchImageDownload(
+                          options.where((o) => !_isCover(o)).toList(),
+                        ),
+                  icon: const Icon(Icons.collections_rounded),
+                  label: Text(
+                    '保存全部图片 (${options.where((o) => !_isCover(o)).length} 张)',
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
       ),

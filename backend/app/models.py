@@ -15,6 +15,7 @@ class ResolveRequest(BaseModel):
     url: str = Field(min_length=8, max_length=4096)
     bilibili_cookie: str | None = Field(default=None, max_length=8192)
     douyin_cookie: str | None = Field(default=None, max_length=8192)
+    cookies_txt: str | None = Field(default=None, max_length=262144)
 
 
 class MediaOption(BaseModel):

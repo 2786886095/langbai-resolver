@@ -237,6 +237,7 @@ async def resolve_media(request: ResolveRequest) -> MediaInfo:
                     request.url,
                     request.bilibili_cookie,
                     request.douyin_cookie,
+                    request.cookies_txt,
                 )
     except TimeoutError as exc:
         raise HTTPException(status_code=504, detail="解析任务超时") from exc

@@ -261,6 +261,7 @@ class LocalMediaService {
     String url, {
     String? bilibiliCookie,
     String? douyinCookie,
+    String? cookiesTxt,
   }) async {
     if (!isSupported) {
       throw const LocalMediaException('当前平台未启用本地解析器');
@@ -270,6 +271,7 @@ class LocalMediaService {
         'url': url,
         'bilibili_cookie': ?bilibiliCookie,
         'douyin_cookie': ?douyinCookie,
+        'cookies_txt': ?cookiesTxt,
       });
       final json = _normalize(raw);
       if (json is! Map<String, dynamic>) {

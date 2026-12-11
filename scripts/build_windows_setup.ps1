@@ -130,6 +130,8 @@ try {
         --specpath $BackendWork `
         --paths $BackendRoot `
         --collect-all yt_dlp `
+        --collect-all yt_dlp_ejs `
+        --collect-all curl_cffi `
         --collect-submodules uvicorn `
         --collect-submodules anyio `
         run_backend.py

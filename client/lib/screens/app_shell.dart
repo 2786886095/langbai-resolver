@@ -19,6 +19,7 @@ import '../services/download_types.dart';
 import '../services/link_detector.dart';
 import '../services/local_media_service.dart';
 import '../services/service_credential_store.dart';
+import '../services/site_cookie_store.dart';
 import '../services/update_installer.dart';
 import '../services/update_models.dart';
 import '../services/update_service.dart';
@@ -183,6 +184,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         _checkForUpdates(automatic: true);
       }
     });
+    if (SiteCookieStore.isSupported) {
+      unawaited(SiteCookieStore.instance.restore());
+    }
     if (LocalMediaService.isSupported) {
       unawaited(_refreshLocalParser(preferences));
     }
@@ -822,6 +826,88 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                             },
                             child: const Text('保存'),
                           ),
+                        ],
+                      ),
+                    ],
+                    if (SiteCookieStore.isSupported) ...[
+                      const SizedBox(height: 18),
+                      const Text(
+                        '站点 Cookie（可选）',
+                        style: TextStyle(fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        SiteCookieStore.instance.hasCookies
+                            ? '已导入本机 cookies.txt（覆盖 ${SiteCookieStore.instance.domainCount} 个域名），仅加密保存于当前设备并按目标域名过滤发送。'
+                            : '用于 YouTube、小红书、Vimeo 等在当前网络下需要登录校验的站点；不自动读取浏览器数据。',
+                        style: TextStyle(
+                          color: dialogContext.palette.textMuted,
+                          fontSize: 12,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 8,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: () async {
+                              final file = await openFile(
+                                acceptedTypeGroups: const [
+                                  XTypeGroup(
+                                    label: 'Netscape cookies.txt',
+                                    extensions: ['txt'],
+                                  ),
+                                ],
+                              );
+                              if (file == null) return;
+                              try {
+                                final text = await file.readAsString();
+                                final domains = await SiteCookieStore.instance
+                                    .save(text);
+                                setDialogState(() {});
+                                if (!mounted) return;
+                                setState(() => _serviceConfigRevision++);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      '已导入站点 Cookie（覆盖 $domains 个域名）',
+                                    ),
+                                  ),
+                                );
+                              } on Object catch (error) {
+                                if (!mounted) return;
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      '导入失败：${error.toString().replaceFirst('FormatException: ', '')}',
+                                    ),
+                                  ),
+                                );
+                              }
+                            },
+                            icon: const Icon(Icons.cookie_outlined),
+                            label: Text(
+                              SiteCookieStore.instance.hasCookies
+                                  ? '重新导入 cookies.txt'
+                                  : '导入 cookies.txt',
+                            ),
+                          ),
+                          if (SiteCookieStore.instance.hasCookies)
+                            TextButton(
+                              onPressed: () async {
+                                await SiteCookieStore.instance.clear();
+                                setDialogState(() {});
+                                if (!mounted) return;
+                                setState(() => _serviceConfigRevision++);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('已清除本机导入的站点 Cookie'),
+                                  ),
+                                );
+                              },
+                              child: const Text('清除 Cookie'),
+                            ),
                         ],
                       ),
                     ],
