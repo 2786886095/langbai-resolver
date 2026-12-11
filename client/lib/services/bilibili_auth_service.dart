@@ -100,6 +100,7 @@ class BilibiliAuthService {
       }
     }
     if (!isLoggedIn) return null;
+    _account ??= const BilibiliAccount(name: 'B站用户');
     try {
       return await refreshAccount();
     } on Object {
@@ -176,9 +177,17 @@ class BilibiliAuthService {
     if (cookie == null) {
       throw const BilibiliAuthException('登录已确认，但未收到B站会话信息');
     }
-    _cookieHeader = cookie;
+    // The QR callback confirms the session, independently of profile/nav.
+    // A newly scanned account must not inherit the previous account's name.
+    await _storage.delete(key: _bilibiliAccountKey);
     await _storage.write(key: _bilibiliCookieKey, value: cookie);
-    await refreshAccount();
+    _cookieHeader = cookie;
+    _account = const BilibiliAccount(name: 'B站用户');
+    try {
+      await refreshAccount();
+    } on Object {
+      if (_cookieHeader != cookie) rethrow; // Explicit expiry or logout.
+    }
     return const BilibiliPollResult(BilibiliQrState.confirmed);
   }
 
@@ -196,9 +205,13 @@ class BilibiliAuthService {
         .timeout(const Duration(seconds: 20));
     final payload = _decodeResponse(response);
     final data = Map<String, dynamic>.from(payload['data'] as Map? ?? const {});
-    if (payload['code'] != 0 || data['isLogin'] != true) {
+    if (payload['code'] == -101 ||
+        (payload['code'] == 0 && data['isLogin'] == false)) {
       await logout();
       throw const BilibiliAuthException('B站登录已失效，请重新扫码');
+    }
+    if (payload['code'] != 0 || data['isLogin'] != true) {
+      throw const BilibiliAuthException('暂时无法获取B站账号资料，已保留登录会话');
     }
     final vip = Map<String, dynamic>.from(
       (data['vip_label'] ?? data['vipLabel']) as Map? ?? const {},

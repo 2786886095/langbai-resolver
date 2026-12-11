@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
@@ -16,6 +18,8 @@ class _DouyinLoginPageState extends State<DouyinLoginPage> {
   WebViewEnvironment? _environment;
   bool _preparing = true;
   bool _checking = false;
+  bool _reading = false;
+  Timer? _sessionTimer;
   double _progress = 0;
   String? _error;
 
@@ -26,6 +30,10 @@ class _DouyinLoginPageState extends State<DouyinLoginPage> {
   }
 
   Future<void> _prepare() async {
+    setState(() {
+      _preparing = true;
+      _error = null;
+    });
     try {
       final environment = await DouyinSessionService.instance.prepareWebView();
       if (!mounted) return;
@@ -42,31 +50,49 @@ class _DouyinLoginPageState extends State<DouyinLoginPage> {
     }
   }
 
-  Future<void> _finishLogin() async {
+  @override
+  void dispose() {
+    _sessionTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _finishLogin({bool manual = true}) async {
     final controller = _controller;
-    if (controller == null || _checking) return;
-    setState(() {
-      _checking = true;
-      _error = null;
-    });
+    if (controller == null ||
+        _reading ||
+        !mounted ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    _reading = true;
+    if (manual) {
+      setState(() {
+        _checking = true;
+        _error = null;
+      });
+    }
     try {
       final captured = await DouyinSessionService.instance.capture(controller);
-      if (!mounted) return;
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       if (captured) {
+        _sessionTimer?.cancel();
         Navigator.pop(context, true);
-      } else {
-        setState(() => _error = '尚未检测到抖音登录会话，请完成登录后再点“登录完成”');
+      } else if (manual) {
+        setState(() => _error = '尚未收到此应用内官方页面的会话。请确认已在此页完成登录，并稍等片刻。');
       }
-    } on Object catch (error) {
-      if (mounted) setState(() => _error = '读取登录会话失败：$error');
+    } on Object {
+      if (mounted && manual) setState(() => _error = '无法读取或保存本机会话，请检查应用存储后重试。');
     } finally {
-      if (mounted) setState(() => _checking = false);
+      _reading = false;
+      if (mounted && manual) setState(() => _checking = false);
     }
   }
 
   bool _isAllowedNavigation(WebUri? url) {
     if (url == null) return true;
-    if (!{'http', 'https'}.contains(url.scheme.toLowerCase())) return false;
+    if (url.scheme.toLowerCase() != 'https' || url.userInfo.isNotEmpty) {
+      return false;
+    }
     final host = url.host.toLowerCase();
     return host == 'douyin.com' ||
         host.endsWith('.douyin.com') ||
@@ -81,7 +107,9 @@ class _DouyinLoginPageState extends State<DouyinLoginPage> {
         title: const Text('抖音登录'),
         actions: [
           TextButton(
-            onPressed: _checking ? null : _finishLogin,
+            onPressed: _checking || _controller == null
+                ? null
+                : () => _finishLogin(),
             child: _checking
                 ? const SizedBox.square(
                     dimension: 18,
@@ -98,7 +126,9 @@ class _DouyinLoginPageState extends State<DouyinLoginPage> {
             width: double.infinity,
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
             color: context.palette.navigationSelected,
-            child: const Text('请在下方抖音官方页面完成登录。langbai解析只保存解析所需会话，不保存账号密码。'),
+            child: const Text(
+              '请在下方抖音官方页面登录。首次登录成功后会自动返回；若未返回可点“登录完成”。系统浏览器或抖音 App 的登录不会同步。',
+            ),
           ),
           if (_progress > 0 && _progress < 1)
             LinearProgressIndicator(value: _progress),
@@ -138,7 +168,21 @@ class _DouyinLoginPageState extends State<DouyinLoginPage> {
                       supportMultipleWindows: false,
                     ),
                     onWebViewCreated: (controller) {
-                      _controller = controller;
+                      if (mounted) setState(() => _controller = controller);
+                    },
+                    onLoadStop: (_, url) {
+                      // A QR confirmation can finish without another page navigation.
+                      // Do not immediately close a deliberate session refresh.
+                      if (!mounted ||
+                          !_isAllowedNavigation(url) ||
+                          url == null ||
+                          DouyinSessionService.instance.isLoggedIn) {
+                        return;
+                      }
+                      _sessionTimer ??= Timer.periodic(
+                        const Duration(seconds: 2),
+                        (_) => _finishLogin(manual: false),
+                      );
                     },
                     onProgressChanged: (_, progress) {
                       if (mounted) setState(() => _progress = progress / 100);

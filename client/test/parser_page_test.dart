@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:media_harbor/pages/parser_page.dart';
 import 'package:media_harbor/theme/langbai_theme.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -40,6 +41,7 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
   });
 
   tearDown(() async {
@@ -158,6 +160,27 @@ void main() {
     expect(resolveCalls, 1);
   });
 
+  testWidgets(
+    'identified but not downloadable is a result, not a connection error',
+    (tester) async {
+      mockResolver(
+        payload: {
+          ..._imagePayload(),
+          'title': '已识别的作品',
+          'options': <Object?>[],
+          'warnings': ['该作品暂不支持保存'],
+        },
+      );
+      await tester.pumpWidget(app());
+      await resolve(tester);
+      expect(find.text('已识别的作品'), findsOneWidget);
+      expect(find.text('该作品暂不支持保存'), findsOneWidget);
+      expect(find.text('打开原帖'), findsOneWidget);
+      expect(find.text('下载所选资源'), findsNothing);
+      expect(find.textContaining('无法连接解析服务'), findsNothing);
+    },
+  );
+
   testWidgets('image grid fits portrait, landscape, safe areas and keyboard', (
     tester,
   ) async {
@@ -238,4 +261,41 @@ void main() {
     expect(find.text('暂不登录'), findsOneWidget);
     debugDefaultTargetPlatformOverride = null;
   });
+
+  testWidgets(
+    'restored Douyin session is used on the first request without a second login prompt',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      FlutterSecureStorage.setMockInitialValues({
+        'douyin_login_cookie_v1': 'sessionid=test-only',
+      });
+      final attempts = <Object?>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(_channel, (call) async {
+            if (call.method == 'resolve') {
+              attempts.add(call.arguments['douyin_cookie']);
+              throw PlatformException(
+                code: 'RESOLVE_ERROR',
+                message: '该作品需要抖音登录',
+              );
+            }
+            return null;
+          });
+      await tester.pumpWidget(app());
+      await tester.enterText(
+        find.byType(TextField).first,
+        'https://v.douyin.com/example/',
+      );
+      await tester.ensureVisible(find.text('开始解析'));
+      await tester.tap(find.text('开始解析'));
+      await tester.pumpAndSettle();
+      expect(attempts, ['sessionid=test-only']);
+      expect(find.text('本机已保存抖音会话'), findsOneWidget);
+      expect(find.text('刷新会话'), findsOneWidget);
+      expect(find.textContaining('已使用本机会话'), findsOneWidget);
+      expect(find.text('去登录'), findsNothing);
+      debugDefaultTargetPlatformOverride = null;
+    },
+  );
 }

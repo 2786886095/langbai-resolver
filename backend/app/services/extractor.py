@@ -21,6 +21,7 @@ from bs4 import BeautifulSoup
 
 from app.config import Settings
 from app.models import AssetKind, MediaInfo, MediaOption
+from app.services import x_public_media
 from app.services.security import (
     guarded_dns_resolution,
     read_limited,
@@ -137,8 +138,11 @@ def _is_douyin_url(value: str) -> bool:
 
 
 def _may_send_douyin_cookie(value: str) -> bool:
-    hostname = (urlparse(value).hostname or "").lower()
-    return hostname == "douyin.com" or hostname.endswith(".douyin.com")
+    parsed = urlparse(value)
+    hostname = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and parsed.port in (None, 443) and (
+        hostname == "douyin.com" or hostname.endswith(".douyin.com")
+    )
 
 
 def _clean_bilibili_cookie(value: str | None, url: str) -> str | None:
@@ -242,6 +246,7 @@ class DownloadSpec:
     cookie_header: str | None = None
     cookie_site: str | None = None
     headers: dict[str, str] | None = None
+    extractor_source_url: str | None = None
 
 
 @dataclass(slots=True)
@@ -383,10 +388,7 @@ def _direct_headers(
         and (target_host == "bilibili.com" or target_host.endswith(".bilibili.com"))
     ) or (
         _is_douyin_url(source_url)
-        and (
-            target_host == "douyin.com"
-            or target_host.endswith(".douyin.com")
-        )
+        and _may_send_douyin_cookie(media_url)
     )
     if site_cookie and same_cookie_site:
         result["Cookie"] = site_cookie
@@ -443,6 +445,21 @@ class ResolverService:
             self._store(direct_entry, source_cache_key)
             return direct_entry.media
         fallback_warnings: list[str] = []
+        x_status = x_public_media.status_id(url)
+        if x_status:
+            try:
+                entry = await self._blocking(self._resolve_x_post, url, x_status)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in {401, 403, 404, 410, 429, 451}:
+                    raise yt_dlp.utils.DownloadError(
+                        f"X 未公开返回该帖子（HTTP {exc.response.status_code}）"
+                    ) from exc
+            except httpx.RequestError:
+                pass  # A transient HTML/network failure may not affect yt-dlp.
+            else:
+                if entry is not None:
+                    self._store(entry, source_cache_key)
+                    return entry.media
         if self._is_kuaishou_url(url):
             try:
                 entry = await self._blocking(self._resolve_kuaishou_share, url)
@@ -462,7 +479,13 @@ class ResolverService:
                 entry = await self._blocking(
                     self._resolve_douyin_share, url, douyin_cookie_header
                 )
-            except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in {401, 403, 404, 410, 429, 451}:
+                    raise yt_dlp.utils.DownloadError(
+                        f"抖音未公开返回该作品（HTTP {exc.response.status_code}）"
+                    ) from exc
+                fallback_warnings.append("抖音分享服务暂不可用，已尝试通用解析。")
+            except (httpx.RequestError, KeyError, TypeError, ValueError):
                 fallback_warnings.append("抖音专用解析器暂不可用，已尝试通用解析。")
             else:
                 self._store(entry, source_cache_key)
@@ -472,14 +495,22 @@ class ResolverService:
                 self._resolve_with_ytdlp, url, cookie_header, cookie_site
             )
         except yt_dlp.utils.DownloadError as error:
+            if self._is_douyin_url(url):
+                # A template's OG image is not a downloadable video or album.
+                raise yt_dlp.utils.DownloadError(
+                    "抖音未返回可保存的视频或图文；请在原作品中确认可见性和保存权限。"
+                ) from error
+            if x_status:
+                # OpenGraph describes the entire page. Its first <video> can be a reply.
+                raise yt_dlp.utils.DownloadError(
+                    "未能获取该 X 帖子的公开媒体：" + clean_ytdlp_error(error)
+                ) from error
             try:
                 entry = await self._blocking(self._resolve_open_graph, url, str(error))
             except yt_dlp.utils.DownloadError:
                 if browser_cookies_required(error):
                     raise yt_dlp.utils.DownloadError(
-                        "该作品需要抖音登录，请在 langbai解析内登录后重试"
-                        if self._is_douyin_url(url)
-                        else "该平台当前没有可用的匿名公开解析入口"
+                        "该平台当前没有可用的匿名公开解析入口"
                     ) from error
                 raise
         entry.media.warnings[:0] = fallback_warnings
@@ -654,19 +685,20 @@ class ResolverService:
 
     @staticmethod
     def _douyin_video_id(value: str) -> str | None:
-        match = re.search(r"/(?:video|note)/(\d{10,})", value)
+        parsed = urlparse(value)
+        match = re.search(r"/(?:video|note|slides)/([0-9]{10,20})(?:/|$)", parsed.path)
         if match:
             return match.group(1)
-        parsed = urlparse(value)
-        for key in ("modal_id", "aweme_id", "item_id"):
-            match = re.search(rf"(?:^|[?&]){key}=(\d{{10,}})", parsed.query)
-            if match:
-                return match.group(1)
+        query = parse_qs(parsed.query)
+        for key in ("modal_id", "aweme_id", "item_id", "vid"):
+            item_id = (query.get(key) or [""])[0]
+            if re.fullmatch(r"[0-9]{10,20}", item_id):
+                return item_id
         return None
 
     @staticmethod
     def _douyin_content_kind(value: str) -> str:
-        return "note" if re.search(r"/note/\d{10,}", value) else "video"
+        return "note" if re.search(r"/(?:note|slides)/", urlparse(value).path) else "video"
 
     def _fetch_douyin_page(
         self, url: str, cookie_header: str | None = None
@@ -677,14 +709,7 @@ class ResolverService:
                 raise ValueError("抖音短链接跳转到了未知站点")
 
         with httpx.Client(
-            headers={
-                "User-Agent": _DOUYIN_MOBILE_USER_AGENT,
-                **(
-                    {"Cookie": cookie_header}
-                    if cookie_header and _may_send_douyin_cookie(url)
-                    else {}
-                ),
-            },
+            headers={"User-Agent": _DOUYIN_MOBILE_USER_AGENT},
             timeout=20,
             follow_redirects=False,
             trust_env=False,
@@ -693,6 +718,9 @@ class ResolverService:
                 client,
                 "GET",
                 url,
+                headers={"Cookie": cookie_header}
+                if cookie_header and _may_send_douyin_cookie(url)
+                else None,
                 allow_fake_ip_dns=self._settings.allow_fake_ip_dns,
                 max_redirects=self._settings.max_redirects,
                 redirect_validator=validate_douyin_redirect,
@@ -707,64 +735,105 @@ class ResolverService:
     ) -> ResolvedEntry:
         video_id = self._douyin_video_id(url)
         content_kind = self._douyin_content_kind(url)
+        landing_html = None
         if not video_id:
             final_url, landing_html = self._fetch_douyin_page(url, cookie_header)
             video_id = self._douyin_video_id(final_url)
             content_kind = self._douyin_content_kind(final_url)
             if not video_id:
-                match = re.search(r"(?:video|note)[/\\\"]+(\d{10,})", landing_html)
-                video_id = match.group(1) if match else None
-                if match:
-                    content_kind = "note" if "note" in match.group(0) else "video"
+                # A home/error page can also contain recommendations. Its first
+                # arbitrary video URL is not an identifier for this short link.
+                tag = BeautifulSoup(landing_html, "html.parser").select_one('link[rel~="canonical"][href]')
+                canonical = urljoin(final_url, str(tag["href"])) if tag else ""
+                if _is_douyin_url(canonical):
+                    video_id = self._douyin_video_id(canonical)
+                    content_kind = self._douyin_content_kind(canonical)
         if not video_id:
             raise ValueError("无法从抖音链接识别作品 ID")
 
         share_url = f"https://www.iesdouyin.com/share/{content_kind}/{video_id}/"
-        _, share_html = self._fetch_douyin_page(share_url, cookie_header)
-        soup = BeautifulSoup(share_html, "html.parser")
-        router_script = next(
-            (
-                script
-                for script in soup.find_all("script")
-                if (script.string or script.get_text())
-                .lstrip()
-                .startswith("window._ROUTER_DATA =")
-            ),
-            None,
-        )
-        if not router_script:
-            raise ValueError("匿名分享页没有内嵌作品数据")
-        script_text = (router_script.string or router_script.get_text()).strip()
-        router_data = json.loads(script_text.split("=", 1)[1].strip().rstrip(";"))
-        loader_data = router_data.get("loaderData") or {}
-        page_data = next(
-            (
-                value
-                for value in loader_data.values()
-                if isinstance(value, dict)
-                and isinstance(value.get("videoInfoRes"), dict)
-            ),
-            None,
-        )
-        item_list = ((page_data or {}).get("videoInfoRes") or {}).get("item_list") or []
-        item = next(
-            (
-                value
-                for value in item_list
-                if isinstance(value, dict) and str(value.get("aweme_id")) == video_id
-            ),
-            item_list[0] if item_list else None,
-        )
-        if not isinstance(item, dict):
-            raise ValueError("匿名分享页没有返回作品详情")
+        if landing_html is None:
+            _, landing_html = self._fetch_douyin_page(share_url, cookie_header)
+        soup = BeautifulSoup(landing_html, "html.parser")
+
+        def matching(items):
+            return next(
+                (v for v in items if isinstance(v, dict) and str(v.get("aweme_id")) == video_id),
+                None,
+            ) if isinstance(items, list) else None
+
+        item = None
+        for script in soup.find_all("script"):
+            script_text = script.string or script.get_text()
+            marker = re.match(r"\s*window\s*\.\s*_ROUTER_DATA\s*=\s*", script_text)
+            if not marker:
+                continue
+            try:
+                router, _ = json.JSONDecoder().raw_decode(script_text[marker.end():])
+            except json.JSONDecodeError:
+                continue
+            loader = router.get("loaderData") if isinstance(router, dict) else None
+            for page in loader.values() if isinstance(loader, dict) else ():
+                for field in ("videoInfoRes", "noteInfoRes"):
+                    info = page.get(field) if isinstance(page, dict) else None
+                    item = matching(info.get("item_list")) if isinstance(info, dict) else None
+                    if item:
+                        break
+                if item:
+                    break
+            if item:
+                break
+        if not item:
+            # Current share pages often render only a shell; the public page
+            # loads its post by ID from this first-party JSON resource.
+            query = urlencode({"aweme_ids": f"[{video_id}]"})
+            _, raw = self._fetch_douyin_page(
+                f"https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?{query}"
+            )
+            data = json.loads(raw)
+            if not isinstance(data, dict) or data.get("status_code") != 0:
+                raise ValueError("抖音公开分享接口暂未返回作品详情")
+            if matching(data.get("filter_list")):
+                raise yt_dlp.utils.DownloadError("抖音未公开返回该作品，无法获取可保存的媒体")
+            item = matching(data.get("aweme_details"))
+        if not item:
+            raise ValueError("抖音公开分享页没有返回对应作品")
+        status = item.get("status")
+        if isinstance(status, dict) and any(
+            status.get(key) is True for key in ("is_private", "is_delete", "is_prohibited", "self_see")
+        ):
+            raise yt_dlp.utils.DownloadError("抖音未公开返回该作品，无法获取可保存的媒体")
 
         media_id = uuid.uuid4().hex
         specs: dict[str, DownloadSpec] = {}
         video = item.get("video") if isinstance(item.get("video"), dict) else {}
+        def urls_for(address, *fields):
+            if not isinstance(address, dict):
+                return []
+            return list(dict.fromkeys(
+                value for key in fields
+                if isinstance(address.get(key), list)
+                for value in address[key]
+                if isinstance(value, str) and value.startswith(("https://", "http://"))
+            ))
+
+        control = item.get("video_control")
+        restricted = item.get("prevent_download") is True or (
+            isinstance(control, dict) and control.get("allow_download") is False
+        )
+        images = item.get("images")
+        images = images if isinstance(images, list) else []
+        # A still-image post may also expose a generated slideshow. Preserve
+        # the actual images rather than treating the slideshow as the post.
+        gallery = bool(images) and (content_kind == "note" or item.get("aweme_type") in (2, 68, 150))
         play_url, fallback_play_urls = _select_douyin_play_urls(video.get("play_addr"))
+        downloads = urls_for(video.get("download_addr"), "url_list")
+        if downloads:
+            candidates = list(dict.fromkeys(downloads + ([play_url] if play_url else []) + list(fallback_play_urls)))
+            play_url, fallback_play_urls = candidates[0], tuple(candidates[1:])
         width = _as_int(video.get("width"))
         height = _as_int(video.get("height"))
-        if play_url:
+        if play_url and not (restricted or gallery):
             ratio_match = re.search(r"(?:[?&])ratio=([^&]+)", play_url)
             resolution = (
                 ratio_match.group(1)
@@ -777,9 +846,7 @@ class ResolverService:
                 id="video:douyin-share",
                 kind=AssetKind.VIDEO,
                 label=(
-                    "抖音公开视频 · 无平台水印优先（失败时使用原站兼容源）"
-                    if fallback_play_urls
-                    else "抖音公开视频 · MP4"
+                    "抖音公开视频 · 原站下载" if downloads else "抖音公开视频 · MP4"
                 ),
                 extension="mp4",
                 resolution=resolution,
@@ -791,22 +858,16 @@ class ResolverService:
             )
 
         image_sources: list[tuple[str, str]] = []
-        cover_urls = (video.get("cover") or {}).get("url_list") or []
-        cover_url = next(
-            (str(value) for value in cover_urls if str(value).startswith("http")), None
-        )
-        if cover_url:
+        cover_urls = urls_for(video.get("cover"), "url_list")
+        cover_url = cover_urls[0] if cover_urls else None
+        if cover_url and specs and not images:
             image_sources.append(("cover", cover_url))
-        for index, image in enumerate(item.get("images") or [], start=1):
-            if not isinstance(image, dict):
-                continue
-            urls = image.get("url_list") or image.get("download_url_list") or []
-            image_url = next(
-                (str(value) for value in urls if str(value).startswith("http")), None
-            )
-            if image_url:
-                image_sources.append((str(index), image_url))
-        for label, image_url in image_sources[:20]:
+        for index, image in enumerate(images, start=1):
+            urls = urls_for(image, "url_list", "download_url_list")
+            if urls and not restricted:
+                cover_url = cover_url or urls[0]
+                image_sources.append((str(index), urls[0]))
+        for label, image_url in image_sources:
             extension = urlparse(image_url).path.rsplit(".", 1)[-1].lower()
             if extension not in {"jpg", "jpeg", "png", "webp", "avif"}:
                 extension = "jpg"
@@ -818,25 +879,22 @@ class ResolverService:
                 preview_url=image_url,
             )
             specs[option.id] = DownloadSpec(option=option, direct_url=image_url)
-        if not specs:
+        if not specs and not restricted:
             raise ValueError("匿名分享页没有返回视频或图片地址")
 
         author = item.get("author") if isinstance(item.get("author"), dict) else {}
         title = str(item.get("desc") or "").strip() or f"抖音作品 {video_id}"
         media = MediaInfo(
             media_id=media_id,
-            source_url=url,
+            source_url=f"https://www.douyin.com/{'note' if gallery else content_kind}/{video_id}",
             title=title,
             creator=str(author.get("nickname") or "").strip() or None,
             platform="Douyin",
             duration_seconds=(_as_int(video.get("duration")) or 0) // 1000 or None,
             thumbnail_url=cover_url,
             options=[spec.option for spec in specs.values()],
-            warnings=[
-                "已使用当前设备加密保存的抖音登录会话。"
-                if cookie_header
-                else "匿名分享页可能使用站点临时 Cookie。"
-            ],
+            warnings=["抖音未开放该作品的保存权限，可打开原作品观看。"] if restricted
+            else ["媒体来自抖音匿名分享页。"],
         )
         return ResolvedEntry(media=media, specs=specs, created_at=time.time())
 
@@ -1260,6 +1318,63 @@ class ResolverService:
             warnings=warnings,
         )
         return ResolvedEntry(media=media, specs=specs, created_at=time.time())
+
+    def _resolve_x_post(self, url: str, post_id: str) -> ResolvedEntry | None:
+        def check_redirect(target: str) -> None:
+            if x_public_media.status_id(target) != post_id:
+                raise yt_dlp.utils.DownloadError("X 未返回该帖子，可能已删除或需要登录。")
+
+        with httpx.Client(timeout=12, trust_env=False) as client:
+            with stream_public_response(
+                client, "GET", x_public_media.page_url(url),
+                allow_fake_ip_dns=self._settings.allow_fake_ip_dns,
+                max_redirects=self._settings.max_redirects, redirect_validator=check_redirect,
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "text/html"},
+            ) as response:
+                response.raise_for_status()
+                html = read_limited(response, self._settings.max_html_bytes).decode("utf-8", errors="replace")
+        post = x_public_media.parse_post(html, post_id)
+        if post is None or (not post["assets"] and post.get("fallback_video")):
+            return None
+        if not post["assets"]:
+            raise yt_dlp.utils.DownloadError("该 X 帖子没有可公开下载的视频或图片。")
+        specs: dict[str, DownloadSpec] = {}
+        for i, asset in enumerate(post["assets"], 1):
+            preview = asset["preview_url"]
+            if asset["kind"] == "image":
+                option = MediaOption(id=f"image:{i}", kind=AssetKind.IMAGE, label=f"图片 {i}",
+                                     extension=asset["extension"], preview_url=preview)
+                specs[option.id] = DownloadSpec(option=option, direct_url=asset["url"])
+                continue
+            for j, variant in enumerate(asset["variants"], 1):
+                size = f'{variant["width"]}x{variant["height"]}' if variant["width"] else None
+                option = MediaOption(
+                    id=f"video:{i}:{j}", kind=AssetKind.VIDEO, extension="mp4",
+                    label=f"视频 {i} · {size or 'MP4'}", resolution=size,
+                    bitrate_kbps=variant["bitrate_kbps"], preview_url=preview,
+                )
+                specs[option.id] = DownloadSpec(option=option, direct_url=variant["url"])
+            if preview:
+                ext = urlparse(preview).path.rpartition(".")[2].lower()
+                if ext in {"jpg", "jpeg", "png", "webp"}:
+                    option = MediaOption(id=f"image:cover:{i}", kind=AssetKind.IMAGE,
+                                         label=f"视频 {i} 封面", extension=ext, preview_url=preview)
+                    specs[option.id] = DownloadSpec(option=option, direct_url=preview)
+            if not asset["animated"]:
+                for ext, codec, kbps in [("mp3", "mp3", 320), ("mp3", "mp3", 192), ("m4a", "m4a", 256)]:
+                    option = MediaOption(id=f"audio:{i}:{ext}:{kbps}", kind=AssetKind.AUDIO,
+                                         label=f"视频 {i} 音频 · {ext.upper()} {kbps} kbps",
+                                         extension=ext, bitrate_kbps=kbps)
+                    specs[option.id] = DownloadSpec(option=option, selector="best",
+                                                    preferred_codec=codec, preferred_quality=str(kbps),
+                                                    extractor_source_url=asset["url"])
+        first = post["assets"][0]
+        return ResolvedEntry(media=MediaInfo(
+            media_id=uuid.uuid4().hex, source_url=x_public_media.page_url(url),
+            title=post["title"], creator=post["creator"], platform="X / Twitter",
+            thumbnail_url=first["preview_url"], duration_seconds=first.get("duration_seconds"),
+            options=[spec.option for spec in specs.values()],
+        ), specs=specs, created_at=time.time())
 
     def _resolve_open_graph(self, url: str, extractor_error: str) -> ResolvedEntry:
         headers = {

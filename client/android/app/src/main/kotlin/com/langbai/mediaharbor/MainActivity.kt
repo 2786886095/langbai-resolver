@@ -664,8 +664,32 @@ class MainActivity : FlutterActivity() {
         if (isKuaishouUrl(url)) {
             return cacheResolvedResponse(sourceCacheKey, resolveKuaishouShare(url))
         }
+        PublicPostPages.xUrl(url)?.let { source ->
+            val post = runCatching {
+                val (_, html) = fetchPublicPage(source.page, PUBLIC_DESKTOP_UA) { PublicPostPages.xUrl(it)?.id == source.id }
+                PublicPostPages.xPost(html, source.id)
+            }.getOrNull()
+            if (post != null) {
+                require(post.assets.isNotEmpty()) { "该 X 帖子未提供可保存的公开图片或视频" }
+                val mediaId = UUID.randomUUID().toString()
+                val specs = linkedMapOf<String, LocalOption>()
+                val options = post.assets.mapIndexed { index, asset ->
+                    val id = "${asset.kind}:x:${index + 1}"
+                    specs[id] = LocalOption(asset.kind, asset.ext, directUrl = asset.url)
+                    optionMap(id, asset.kind, "${kindLabel(asset.kind)} ${index + 1} · ${asset.ext.uppercase()}", asset.ext, previewUrl = asset.preview)
+                }
+                resolved[mediaId] = LocalMedia(source.page, post.title, specs)
+                if (resolved.size > 80) resolved.keys.firstOrNull()?.let(resolved::remove)
+                return cacheResolvedResponse(sourceCacheKey, mapOf(
+                    "media_id" to mediaId, "source_url" to source.page, "title" to post.title,
+                    "platform" to "X", "creator" to post.creator, "options" to options,
+                    "thumbnail_url" to post.assets.first().preview, "warnings" to emptyList<String>(),
+                ))
+            }
+        }
         if (isDouyinUrl(url)) {
-            runCatching { resolveDouyinShare(url, douyinCookie) }
+            runCatching { resolveDouyinShare(url) }
+                .onFailure { if (it is PublicPostUnavailable) throw it }
                 .getOrNull()
                 ?.let { return cacheResolvedResponse(sourceCacheKey, it) }
         }
@@ -1106,7 +1130,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun douyinVideoId(value: String): String? {
-        Regex("/(?:video|note)/(\\d{10,})").find(value)?.let { return it.groupValues[1] }
+        Regex("/(?:video|note|slides)/(\\d{10,})(?:/|$)").find(Uri.parse(value).path.orEmpty())?.let { return it.groupValues[1] }
         val uri = runCatching { Uri.parse(value) }.getOrNull() ?: return null
         for (key in listOf("modal_id", "aweme_id", "item_id")) {
             uri.getQueryParameter(key)?.takeIf { it.matches(Regex("\\d{10,}")) }?.let { return it }
@@ -1114,85 +1138,70 @@ class MainActivity : FlutterActivity() {
         return null
     }
 
-    private fun resolveDouyinShare(
-        sourceUrl: String,
-        douyinCookie: String? = null,
-    ): Map<String, Any?> {
-        var videoId = douyinVideoId(sourceUrl)
-        var current = sourceUrl
-        repeat(5) {
-            if (videoId != null) return@repeat
-            val connection = URL(current).openConnection() as HttpURLConnection
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = 15_000
-            connection.readTimeout = 20_000
-            connection.setRequestProperty("User-Agent", DOUYIN_MOBILE_USER_AGENT)
-            douyinCookie?.takeIf { maySendDouyinCookie(current) }
-                ?.let { connection.setRequestProperty("Cookie", it) }
-            connection.connect()
-            val location = connection.getHeaderField("Location")
-            val responseCode = connection.responseCode
-            if (responseCode in 300..399 && !location.isNullOrBlank()) {
-                current = URL(URL(current), location).toString()
-                require(isDouyinUrl(current)) { "抖音短链接跳转到了未知站点" }
-                videoId = douyinVideoId(current)
-            } else {
-                require(responseCode in 200..299) { "抖音短链接返回 $responseCode" }
-                val html = connection.inputStream.use(::readLimitedHtml)
-                videoId = douyinVideoId(connection.url.toString())
-                    ?: Regex("(?:video|note)[/\\\\\"]+(\\d{10,})").find(html)?.groupValues?.get(1)
-            }
-            connection.disconnect()
-        }
-        require(!videoId.isNullOrBlank()) { "无法从抖音链接识别作品 ID" }
+    private class PublicPostUnavailable : RuntimeException("抖音未公开返回该作品。")
 
-        val shareUrl = "https://www.iesdouyin.com/share/video/$videoId/"
-        val connection = URL(shareUrl).openConnection() as HttpURLConnection
-        connection.instanceFollowRedirects = false
-        connection.connectTimeout = 15_000
-        connection.readTimeout = 25_000
-        connection.setRequestProperty("User-Agent", DOUYIN_MOBILE_USER_AGENT)
-        douyinCookie?.takeIf { maySendDouyinCookie(shareUrl) }
-            ?.let { connection.setRequestProperty("Cookie", it) }
-        connection.connect()
-        require(connection.responseCode in 200..299) {
-            "抖音匿名分享页返回 ${connection.responseCode}"
-        }
-        val html = connection.inputStream.use(::readLimitedHtml)
-        connection.disconnect()
-        val marker = "window._ROUTER_DATA ="
-        val markerIndex = html.indexOf(marker)
-        require(markerIndex >= 0) { "匿名分享页没有内嵌作品数据" }
-        val jsonStart = html.indexOf('{', markerIndex + marker.length)
-        val scriptEnd = html.indexOf("</script>", jsonStart)
-        require(jsonStart >= 0 && scriptEnd > jsonStart) { "匿名分享页作品数据不完整" }
-        val routerData = JSONObject(html.substring(jsonStart, scriptEnd).trim().removeSuffix(";"))
-        val loaderData = routerData.optJSONObject("loaderData") ?: error("匿名分享页缺少作品数据")
-        var pageData: JSONObject? = null
-        val loaderKeys = loaderData.keys()
-        while (loaderKeys.hasNext()) {
-            val candidate = loaderData.optJSONObject(loaderKeys.next()) ?: continue
-            if (candidate.optJSONObject("videoInfoRes") != null) {
-                pageData = candidate
-                break
+    private fun fetchPublicPage(url: String, ua: String, allowed: (String) -> Boolean): Pair<String, String> {
+        var current = url
+        repeat(6) {
+            require(URL(current).protocol == "https" && allowed(current)) { "公开分享页跳转到了未受支持的站点" }
+            val connection = URL(current).openConnection() as HttpURLConnection
+            try {
+                connection.instanceFollowRedirects = false
+                connection.connectTimeout = 15_000
+                connection.readTimeout = 15_000
+                connection.setRequestProperty("User-Agent", ua)
+                val status = connection.responseCode
+                if (status in setOf(301, 302, 303, 307, 308)) {
+                    val next = connection.getHeaderField("Location") ?: error("分享链接跳转无目标")
+                    current = URL(URL(current), next).toString()
+                } else {
+                    require(status in 200..299) { "公开分享页返回 $status" }
+                    return current to connection.inputStream.use(::readLimitedHtml)
+                }
+            } finally {
+                connection.disconnect()
             }
         }
-        val itemList = pageData?.optJSONObject("videoInfoRes")?.optJSONArray("item_list")
-            ?: error("匿名分享页没有返回作品详情")
-        var item: JSONObject? = null
-        for (index in 0 until itemList.length()) {
-            val candidate = itemList.optJSONObject(index) ?: continue
-            if (text(candidate, "aweme_id") == videoId || item == null) item = candidate
-            if (text(candidate, "aweme_id") == videoId) break
+        error("分享链接跳转次数过多")
+    }
+
+    private fun resolveDouyinShare(sourceUrl: String): Map<String, Any?> {
+        val (pageUrl, shortHtml) = if (douyinVideoId(sourceUrl) == null) {
+            fetchPublicPage(sourceUrl, DOUYIN_MOBILE_USER_AGENT, ::isDouyinUrl)
+        } else sourceUrl to ""
+        val videoId = douyinVideoId(pageUrl) ?: error("无法从抖音链接识别作品 ID")
+        val route = if (Regex("/(?:note|slides)/").containsMatchIn(Uri.parse(pageUrl).path.orEmpty())) "slides" else "video"
+        val html = shortHtml.ifEmpty {
+            fetchPublicPage("https://www.iesdouyin.com/share/$route/$videoId/", DOUYIN_MOBILE_USER_AGENT, ::isDouyinUrl).second
         }
-        val detail = item ?: error("匿名分享页没有返回作品详情")
+        val detail = PublicPostPages.douyinDetail(html, videoId) ?: run {
+            val api = "https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?aweme_ids=%5B$videoId%5D"
+            val data = JSONObject(fetchPublicPage(api, DOUYIN_MOBILE_USER_AGENT, ::isDouyinUrl).second)
+            require(data.optInt("status_code", -1) == 0) { "抖音未提供该作品的公开数据" }
+            if (PublicPostPages.matchingItem(data.optJSONArray("filter_list"), videoId) != null) throw PublicPostUnavailable()
+            PublicPostPages.matchingItem(data.optJSONArray("aweme_details"), videoId)
+        } ?: error("抖音公开分享页未提供该作品，可检查链接或在原站确认可见性")
+        val status = detail.optJSONObject("status")
+        if (listOf("is_private", "is_delete", "is_prohibited", "self_see").any { status?.optBoolean(it) == true }) throw PublicPostUnavailable()
+        val control = detail.optJSONObject("video_control")
+        val failure = control?.optJSONObject("download_info")?.optJSONObject("fail_info")
+        if (detail.optBoolean("prevent_download") || control?.opt("allow_download") == false || !failure?.optString("reason").isNullOrBlank() || (failure?.optInt("code") ?: 0) != 0) {
+            val reason = failure?.optString("msg").orEmpty().substringBefore("，链接已复制").ifBlank { "该公开作品已被设置为不允许保存。" }
+            return mapOf(
+                "media_id" to UUID.randomUUID().toString(), "source_url" to sourceUrl, "platform" to "Douyin",
+                "title" to (text(detail, "desc") ?: "抖音作品 $videoId"), "creator" to detail.optJSONObject("author")?.let { text(it, "nickname") },
+                "duration_seconds" to null, "thumbnail_url" to null, "options" to emptyList<Any>(), "warnings" to listOf(reason),
+            )
+        }
         val video = detail.optJSONObject("video") ?: JSONObject()
         val specs = linkedMapOf<String, LocalOption>()
         val options = mutableListOf<Map<String, Any?>>()
-        val images = detail.optJSONArray("images")
+        val album = detail.optJSONObject("image_post_info")
+        val images = detail.optJSONArray("images")?.takeIf { it.length() > 0 } ?: album?.optJSONArray("images") ?: album?.optJSONArray("image_list")
         val imageCount = images?.length() ?: 0
         val originalPlayUrl = firstHttpUrl(video.optJSONObject("play_addr")?.optJSONArray("url_list"))
-        val playUrl = originalPlayUrl?.let(MediaUrlNormalizer::normalizeDouyinPlayUrl)
+        val downloadUrl = firstHttpUrl(video.optJSONObject("download_addr")?.optJSONArray("url_list"))
+        val playUrl = downloadUrl ?: originalPlayUrl?.let(MediaUrlNormalizer::normalizeDouyinPlayUrl)
         val width = positiveInt(video, "width")
         val height = positiveInt(video, "height")
         if (MediaUrlNormalizer.shouldExposeDouyinVideo(playUrl, imageCount)) {
@@ -1210,13 +1219,13 @@ class MainActivity : FlutterActivity() {
             options += optionMap(
                 id = id,
                 kind = "video",
-                label = "抖音公开视频 · MP4 · 无平台水印优先，失败时使用原站兼容源",
+                label = "抖音公开视频 · MP4",
                 extension = "mp4",
                 resolution = resolution,
             )
         }
         val coverUrl = firstHttpUrl(video.optJSONObject("cover")?.optJSONArray("url_list"))
-        if (coverUrl != null && imageCount == 0) {
+        if (coverUrl != null && imageCount == 0 && playUrl != null) {
             val extension = extensionFromUrl(coverUrl, "jpg")
             specs["image:cover"] = LocalOption(
                 "image",
@@ -1263,7 +1272,6 @@ class MainActivity : FlutterActivity() {
             sourceUrl,
             title,
             specs,
-            douyinCookie = douyinCookie,
         )
         return mapOf(
             "media_id" to mediaId,
@@ -1275,13 +1283,9 @@ class MainActivity : FlutterActivity() {
             "thumbnail_url" to coverUrl,
             "options" to options,
             "warnings" to listOfNotNull(
-                if (douyinCookie != null) {
-                    "已使用本机加密保存的抖音登录会话。"
-                } else {
-                    "匿名分享页可能使用站点临时 Cookie。"
-                },
+                "已从抖音公开分享数据提取，未发送登录 Cookie。",
                 originalPlayUrl?.takeIf { it != playUrl && imageCount == 0 }?.let {
-                    "无平台水印优先，失败时使用原站兼容源。"
+                    "优先使用原站下载地址，失败时尝试备用媒体源。"
                 },
             ),
         )
@@ -2145,6 +2149,7 @@ class MainActivity : FlutterActivity() {
         private const val MAX_HTML_BYTES = 8 * 1024 * 1024
         private const val MAX_DOWNLOAD_BYTES = 8L * 1024 * 1024 * 1024
         private const val RESOLVE_CACHE_TTL_MS = 5L * 60 * 1000
+        private const val PUBLIC_DESKTOP_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"
         private const val DOUYIN_MOBILE_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36"
         private const val KUAISHOU_MOBILE_USER_AGENT =

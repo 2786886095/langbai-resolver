@@ -838,7 +838,7 @@ class JobManager:
                 else:
                     path = await self._download_ytdlp_isolated(
                         job_id,
-                        entry.media.source_url,
+                        spec.extractor_source_url or entry.media.source_url,
                         spec,
                         job_dir,
                     )

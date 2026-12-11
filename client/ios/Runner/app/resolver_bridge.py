@@ -17,6 +17,8 @@ from typing import Any
 import certifi
 import yt_dlp
 
+import x_public_media
+
 from media_url_utils import (
     is_obvious_text_media_error,
     normalize_douyin_play_url,
@@ -606,7 +608,7 @@ def _resolve_kuaishou_share(url: str) -> dict[str, Any]:
 
 
 def _douyin_video_id(value: str) -> str | None:
-    match = re.search(r"/(?:video|note)/(\d{10,})", value)
+    match = re.search(r"/(?:video|note|slides)/(\d{10,})(?:/|$)", urllib.parse.urlsplit(value).path)
     if match:
         return match.group(1)
     query = urllib.parse.parse_qs(urllib.parse.urlparse(value).query)
@@ -626,84 +628,112 @@ def _first_http_url(value: object) -> str | None:
     )
 
 
+class _PublicPostUnavailable(RuntimeError):
+    """An upstream denial is terminal, not a reason to try another extractor."""
+
+
+class _PublicPageRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self, allowed):
+        self.allowed = allowed
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https" or not self.allowed(newurl):
+            raise RuntimeError("公开分享页跳转到了未受支持的站点")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch_public_page(url: str, allowed, user_agent: str) -> tuple[str, str]:
+    if urllib.parse.urlsplit(url).scheme != "https" or not allowed(url):
+        raise RuntimeError("不是支持的 HTTPS 分享链接")
+    opener = urllib.request.build_opener(
+        _PublicPageRedirect(allowed), urllib.request.HTTPSHandler(context=_SSL_CONTEXT)
+    )
+    with opener.open(urllib.request.Request(url, headers={"User-Agent": user_agent}), timeout=15) as response:
+        return response.geturl(), _read_limited_html(response)
+
+
+def _matching_douyin_item(rows, video_id: str):
+    if isinstance(rows, list):
+        return next((item for item in rows if isinstance(item, dict) and str(item.get("aweme_id")) == video_id), None)
+    return None
+
+
 def _resolve_douyin_share(
     url: str, cookie_header: str | None = None
 ) -> dict[str, Any]:
+    page_url = url
     video_id = _douyin_video_id(url)
+    html = ""
     if not video_id:
-        request = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": _USER_AGENT,
-                **(
-                    {"Cookie": cookie_header}
-                    if cookie_header and _may_send_douyin_cookie(url)
-                    else {}
-                ),
-            },
-        )
-        with urllib.request.urlopen(
-            request, timeout=20, context=_SSL_CONTEXT
-        ) as response:
-            final_url = response.geturl()
-            html = _read_limited_html(response)
-        if not _is_douyin_url(final_url):
-            raise RuntimeError("抖音短链接跳转到了未知站点")
-        video_id = _douyin_video_id(final_url)
-        if not video_id:
-            match = re.search(r"(?:video|note)[/\\\"]+(\d{10,})", html)
-            video_id = match.group(1) if match else None
+        page_url, html = _fetch_public_page(url, _is_douyin_url, _USER_AGENT)
+        video_id = _douyin_video_id(page_url)
     if not video_id:
         raise RuntimeError("无法从抖音链接识别作品 ID")
+    if not html:
+        path = urllib.parse.urlsplit(page_url).path
+        route = "slides" if re.search(r"/(?:note|slides)/", path) else "video"
+        _, html = _fetch_public_page(
+            f"https://www.iesdouyin.com/share/{route}/{video_id}/", _is_douyin_url, _USER_AGENT
+        )
+    item = None
+    marker = re.search(r"(?:window\.)?_ROUTER_DATA\s*=\s*", html)
+    if marker:
+        try:
+            data, _ = json.JSONDecoder().raw_decode(html[marker.end():])
+        except ValueError:
+            data = {}
+        loaders = data.get("loaderData") if isinstance(data, dict) else None
+        for page in (loaders.values() if isinstance(loaders, dict) else ()):
+            for field in ("videoInfoRes", "noteInfoRes"):
+                info = page.get(field) if isinstance(page, dict) else None
+                rows = info.get("item_list") if isinstance(info, dict) else None
+                item = _matching_douyin_item(rows, video_id)
+                if item:
+                    break
+            if item:
+                break
+    if item is None:
+        # The public share page can be a client-rendered shell. Its public
+        # JSON feed also serves normal videos; only accept the requested post.
+        query = urllib.parse.urlencode({"aweme_ids": f"[{video_id}]"})
+        _, body = _fetch_public_page(
+            f"https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?{query}",
+            _is_douyin_url, _USER_AGENT,
+        )
+        try:
+            data = json.loads(body)
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and data.get("status_code") == 0:
+            if _matching_douyin_item(data.get("filter_list"), video_id):
+                raise _PublicPostUnavailable("抖音未公开返回该作品。")
+            item = _matching_douyin_item(data.get("aweme_details"), video_id)
+    if not item:
+        raise RuntimeError("抖音公开分享页未提供该作品，可检查链接或在原站确认可见性")
 
-    share_url = f"https://www.iesdouyin.com/share/video/{video_id}/"
-    request = urllib.request.Request(
-        share_url,
-        headers={
-            "User-Agent": _USER_AGENT,
-            **(
-                {"Cookie": cookie_header}
-                if cookie_header and _may_send_douyin_cookie(share_url)
-                else {}
-            ),
-        },
-    )
-    with urllib.request.urlopen(request, timeout=25, context=_SSL_CONTEXT) as response:
-        html = _read_limited_html(response)
-    marker = "window._ROUTER_DATA ="
-    marker_index = html.find(marker)
-    json_start = html.find("{", marker_index + len(marker))
-    script_end = html.find("</script>", json_start)
-    if marker_index < 0 or json_start < 0 or script_end <= json_start:
-        raise RuntimeError("匿名分享页没有内嵌作品数据")
-    router_data = json.loads(html[json_start:script_end].strip().removesuffix(";"))
-    loader_data = router_data.get("loaderData") or {}
-    page_data = next(
-        (
-            value
-            for value in loader_data.values()
-            if isinstance(value, dict) and isinstance(value.get("videoInfoRes"), dict)
-        ),
-        None,
-    )
-    item_list = ((page_data or {}).get("videoInfoRes") or {}).get("item_list") or []
-    item = next(
-        (
-            value
-            for value in item_list
-            if isinstance(value, dict) and str(value.get("aweme_id")) == video_id
-        ),
-        item_list[0] if item_list else None,
-    )
-    if not isinstance(item, dict):
-        raise RuntimeError("匿名分享页没有返回作品详情")
+    status = item.get("status") or {}
+    if any(status.get(key) is True for key in ("is_private", "is_delete", "is_prohibited", "self_see")):
+        raise _PublicPostUnavailable("抖音未公开返回该作品。")
+    control = item.get("video_control") or {}
+    failure = (control.get("download_info") or {}).get("fail_info") or {}
+    if item.get("prevent_download") is True or control.get("allow_download") is False or failure.get("reason") or failure.get("code"):
+        return {
+            "media_id": uuid.uuid4().hex, "source_url": url, "platform": "Douyin",
+            "title": _text(item.get("desc")) or f"抖音作品 {video_id}",
+            "creator": _text((item.get("author") or {}).get("nickname")),
+            "duration_seconds": None, "thumbnail_url": None, "options": [],
+            "warnings": [(_text(failure.get("msg")) or "").partition("，链接已复制")[0] or "该公开作品已被设置为不允许保存。"],
+        }
 
     specs: dict[str, dict[str, Any]] = {}
     options: list[dict[str, object]] = []
     video = item.get("video") if isinstance(item.get("video"), dict) else {}
-    images = [value for value in (item.get("images") or []) if isinstance(value, dict)]
+    album = item.get("image_post_info")
+    album = album if isinstance(album, dict) else {}
+    images = [value for value in (item.get("images") or album.get("images") or album.get("image_list") or []) if isinstance(value, dict)]
     original_play_url = _first_http_url((video.get("play_addr") or {}).get("url_list"))
-    play_url = (
+    download_url = _first_http_url((video.get("download_addr") or {}).get("url_list"))
+    play_url = download_url or (
         normalize_douyin_play_url(original_play_url) if original_play_url else None
     )
     width = _integer(video.get("width"))
@@ -726,7 +756,7 @@ def _resolve_douyin_share(
             _option(
                 "video:douyin-share",
                 "video",
-                "抖音公开视频 · MP4 · 无平台水印优先，失败时使用原站兼容源",
+                "抖音公开视频 · MP4",
                 "mp4",
                 resolution=resolution,
             )
@@ -734,7 +764,7 @@ def _resolve_douyin_share(
 
     cover_url = _first_http_url((video.get("cover") or {}).get("url_list"))
     image_sources: list[tuple[str, str]] = []
-    if cover_url and not images:
+    if cover_url and not images and play_url:
         image_sources.append(("cover", cover_url))
     for index, image in enumerate(images, start=1):
         image_url = _first_http_url(
@@ -788,18 +818,40 @@ def _resolve_douyin_share(
         "thumbnail_url": cover_url,
         "options": options,
         "warnings": [
-            (
-                "已使用本机加密保存的抖音登录会话。"
-                if cookie_header
-                else "匿名分享页可能使用站点临时 Cookie。"
-            ),
+            "已从抖音公开分享数据提取，未发送登录 Cookie。",
             *(
-                ["无平台水印优先，失败时使用原站兼容源。"]
+                ["优先使用原站下载地址，失败时尝试备用媒体源。"]
                 if original_play_url != play_url and not images
                 else []
             ),
         ],
     }
+
+
+def _resolve_x_post(url: str, post_id: str) -> dict[str, Any] | None:
+    canonical = x_public_media.page_url(url)
+    _, html = _fetch_public_page(canonical, lambda value: x_public_media.status_id(value) == post_id, _YTDLP_USER_AGENT)
+    post = x_public_media.parse_post(html, post_id)
+    if post is None:
+        return None
+    assets = post["assets"]
+    if not assets:
+        raise ValueError("该 X 帖子未提供可保存的公开图片或视频")
+    specs, options = {}, []
+    for index, asset in enumerate(assets, start=1):
+        kind, ext = asset["kind"], asset["extension"]
+        option_id = f"{kind}:x:{index}"
+        specs[option_id] = {"kind": kind, "extension": ext, "direct_url": asset["url"]}
+        size = f"{asset['width']}×{asset['height']}" if asset["width"] and asset["height"] else None
+        options.append(_option(option_id, kind, f"{'图片' if kind == 'image' else '视频'} {index} · {ext.upper()}",
+                               ext, resolution=size, bitrate=asset["bitrate_kbps"], preview_url=asset["preview_url"]))
+    media_id = uuid.uuid4().hex
+    _CACHE[media_id] = {"title": post["title"], "source_url": canonical, "specs": specs}
+    if len(_CACHE) > 80:
+        _CACHE.pop(next(iter(_CACHE)))
+    return {"media_id": media_id, "source_url": canonical, "title": post["title"], "creator": post["creator"],
+            "platform": "X", "options": options, "thumbnail_url": assets[0]["preview_url"],
+            "duration_seconds": assets[0].get("duration_seconds"), "warnings": []}
 
 
 def resolve(argument: str) -> str:
@@ -809,13 +861,23 @@ def resolve(argument: str) -> str:
         raise ValueError("未在粘贴内容中找到 http 或 https 链接")
     if _is_kuaishou_url(url):
         return json.dumps(_resolve_kuaishou_share(url), ensure_ascii=False)
+    post_id = x_public_media.status_id(url)
+    if post_id:
+        try:
+            post = _resolve_x_post(url, post_id)
+        except (RuntimeError, OSError):
+            post = None  # Ordinary extractor can still handle older X page layouts.
+        if post:
+            return json.dumps(post, ensure_ascii=False)
     douyin_cookie = _clean_douyin_cookie(request.get("douyin_cookie"), url)
     if _is_douyin_url(url):
         try:
             return json.dumps(
                 _resolve_douyin_share(url, douyin_cookie), ensure_ascii=False
             )
-        except (RuntimeError, ValueError, json.JSONDecodeError):
+        except _PublicPostUnavailable:
+            raise
+        except (RuntimeError, ValueError, OSError):
             pass
 
     url = _normalize_bilibili_url(url)

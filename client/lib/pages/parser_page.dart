@@ -51,7 +51,11 @@ class _ParserPageState extends State<ParserPage> {
   final _urlController = TextEditingController();
   late final TextEditingController _serverController;
   late ApiClient _api;
+  late final Future<void> _endpointReady;
+  late final Future<void> _douyinReady;
+  late final Future<void> _bilibiliReady;
   MediaInfo? _media;
+  Uri? _resolvedSource;
   MediaOption? _selected;
   AssetKind _kind = AssetKind.video;
   DownloadJob? _job;
@@ -94,13 +98,14 @@ class _ParserPageState extends State<ParserPage> {
     _serverController = TextEditingController(text: _defaultApiUrl);
     _api = ApiClient(_defaultApiUrl);
     _taskSaveDestination = widget.defaultSaveDestination;
+    _endpointReady = _restoreApiUrl();
+    _douyinReady = _endpointReady.then((_) => _restoreDouyinSession());
+    _bilibiliReady = _endpointReady.then((_) => _restoreBilibiliAccount());
     _initialize();
   }
 
   Future<void> _initialize() async {
-    await _restoreApiUrl();
-    await _restoreBilibiliAccount();
-    await _restoreDouyinSession();
+    await _endpointReady;
     final initialUrl = widget.initialUrl?.trim();
     if (!mounted || initialUrl == null || initialUrl.isEmpty) return;
     _urlController.text = initialUrl;
@@ -142,38 +147,42 @@ class _ParserPageState extends State<ParserPage> {
         host.endsWith('.iesdouyin.com');
   }
 
-  Future<bool> _requestDouyinLogin(String message) async {
+  Future<bool> _requestDouyinLogin({bool fromError = true}) async {
     if (!_douyinLoginAvailable || _douyinAuthBusy || !mounted) {
       return false;
     }
+    if (fromError && DouyinSessionService.instance.isLoggedIn) return false;
     setState(() => _douyinAuthBusy = true);
     try {
-      final accepted = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Row(
-            children: [
-              Icon(Icons.login_rounded),
-              SizedBox(width: 10),
-              Text('该作品需要抖音会话'),
-            ],
-          ),
-          content: Text(
-            '${_douyinLoggedIn ? '当前会话可能已过期，请重新进入登录页刷新。' : '匿名解析已被抖音限制，可以登录后自动重试。'}\n\n'
-            '会话只加密保存在当前设备，不读取浏览器 Cookie，也不会发送给非抖音域名。',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('暂不登录'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(_douyinLoggedIn ? '刷新登录' : '去登录'),
-            ),
-          ],
-        ),
-      );
+      final accepted =
+          !fromError ||
+          (await showDialog<bool>(
+                context: context,
+                builder: (context) => AlertDialog(
+                  title: const Row(
+                    children: [
+                      Icon(Icons.login_rounded),
+                      SizedBox(width: 10),
+                      Text('该作品需要抖音会话'),
+                    ],
+                  ),
+                  content: Text(
+                    '${_douyinLoggedIn ? '当前会话可能已过期，请重新进入登录页刷新。' : '匿名解析已被抖音限制，可以登录后自动重试。'}\n\n'
+                    '会话只加密保存在当前设备，不读取浏览器 Cookie，也不会发送给非抖音域名。',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, false),
+                      child: const Text('暂不登录'),
+                    ),
+                    FilledButton(
+                      onPressed: () => Navigator.pop(context, true),
+                      child: Text(_douyinLoggedIn ? '刷新登录' : '去登录'),
+                    ),
+                  ],
+                ),
+              ) ==
+              true);
       if (accepted != true || !mounted) return false;
       final loggedIn = await Navigator.of(
         context,
@@ -209,6 +218,17 @@ class _ParserPageState extends State<ParserPage> {
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(const SnackBar(content: Text('已退出并清除本机抖音会话')));
+    } on Object {
+      if (mounted) {
+        setState(() {
+          _douyinLoggedIn = DouyinSessionService.instance.isLoggedIn;
+          _resolutionCache.clear();
+          _media = null;
+          _selected = null;
+          _job = null;
+          _error = '未能完整清除会话，请检查应用的安全存储和内置浏览器后重试。';
+        });
+      }
     } finally {
       if (mounted) setState(() => _douyinAuthBusy = false);
     }
@@ -305,6 +325,10 @@ class _ParserPageState extends State<ParserPage> {
       _job = null;
     });
     try {
+      await _endpointReady;
+      if (_isDouyinUrl(url)) await _douyinReady;
+      if (_isBilibiliUrl(url)) await _bilibiliReady;
+      if (!mounted) return;
       if (!_usesLocalParser) {
         final serviceUri = Uri.tryParse(_api.baseUrl);
         final loopback =
@@ -334,7 +358,7 @@ class _ParserPageState extends State<ParserPage> {
       } on ApiException catch (error) {
         if (!_isDouyinUrl(url) ||
             !isDouyinSessionRequiredError(error.message) ||
-            !await _requestDouyinLogin(error.message)) {
+            !await _requestDouyinLogin()) {
           rethrow;
         }
         douyinCookie = DouyinSessionService.instance.cookieHeader;
@@ -346,7 +370,7 @@ class _ParserPageState extends State<ParserPage> {
       } on LocalMediaException catch (error) {
         if (!_isDouyinUrl(url) ||
             !isDouyinSessionRequiredError(error.message) ||
-            !await _requestDouyinLogin(error.message)) {
+            !await _requestDouyinLogin()) {
           rethrow;
         }
         douyinCookie = DouyinSessionService.instance.cookieHeader;
@@ -359,7 +383,13 @@ class _ParserPageState extends State<ParserPage> {
       if (!mounted) return;
       final availableKinds = media.availableKinds;
       if (availableKinds.isEmpty) {
-        throw const FormatException('解析结果没有可下载的媒体资源');
+        // Metadata-only is a valid response, e.g. a public post with saving disabled.
+        setState(() {
+          _media = media;
+          _selected = null;
+          _resolvedSource = Uri.tryParse(url);
+        });
+        return;
       }
       final kind = availableKinds.contains(AssetKind.video)
           ? AssetKind.video
@@ -374,9 +404,13 @@ class _ParserPageState extends State<ParserPage> {
         );
       });
     } on ApiException catch (error) {
-      if (mounted) setState(() => _error = error.message);
+      if (mounted) {
+        setState(() => _error = _resolutionMessage(url, error.message));
+      }
     } on LocalMediaException catch (error) {
-      if (mounted) setState(() => _error = error.message);
+      if (mounted) {
+        setState(() => _error = _resolutionMessage(url, error.message));
+      }
     } on TimeoutException {
       if (mounted) setState(() => _error = '解析超时，请检查解析服务或稍后重试');
     } on Object catch (error) {
@@ -384,6 +418,18 @@ class _ParserPageState extends State<ParserPage> {
     } finally {
       if (mounted) setState(() => _resolving = false);
     }
+  }
+
+  String _resolutionMessage(String url, String message) {
+    if (!_isDouyinUrl(url) || !isDouyinSessionRequiredError(message)) {
+      return message;
+    }
+    if (!_douyinLoginAvailable) {
+      return '此作品未能匿名解析。网页版或远程服务不会使用设备上的抖音会话，可在原站查看。';
+    }
+    return DouyinSessionService.instance.isLoggedIn
+        ? '已使用本机会话，但抖音未返回此作品的可下载资源。若官方页面提示登录，请点“刷新会话”。'
+        : message;
   }
 
   Future<MediaInfo> _loadResolution(
@@ -789,6 +835,7 @@ class _ParserPageState extends State<ParserPage> {
     });
     final preferences = await SharedPreferences.getInstance();
     await preferences.setString('api_base_url', normalized);
+    if (mounted && _douyinLoginAvailable) await _restoreDouyinSession();
   }
 
   Future<void> _showSettings() async {
@@ -945,7 +992,7 @@ class _ParserPageState extends State<ParserPage> {
               _buildBilibiliAccountCard(context),
               const SizedBox(height: 18),
             ],
-            if (_douyinLoggedIn) ...[
+            if (_douyinLoginAvailable) ...[
               _buildDouyinAccountCard(context),
               const SizedBox(height: 18),
             ],
@@ -998,7 +1045,9 @@ class _ParserPageState extends State<ParserPage> {
             ),
             const SizedBox(height: 14),
             Text(
-              '仅用于你有权保存的公开、无 DRM 内容。平台规则变化时需更新服务端解析器。',
+              kIsWeb
+                  ? 'Web 版使用所连接的解析服务，不会读取浏览器里的抖音登录，也不能代替原站授权保存。'
+                  : '仅用于你有权保存的公开、无 DRM 内容。',
               style: Theme.of(
                 context,
               ).textTheme.bodySmall?.copyWith(color: context.palette.textMuted),
@@ -1116,14 +1165,14 @@ class _ParserPageState extends State<ParserPage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '抖音会话已启用',
+                  _douyinLoggedIn ? '本机已保存抖音会话' : '抖音登录（可选）',
                   style: Theme.of(
                     context,
                   ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w800),
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  '匿名解析受限时自动使用，仅加密保存在本机',
+                  _douyinLoggedIn ? '解析受限不等于退出登录' : '公开作品先匿名解析；需要时再登录',
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: context.palette.textMuted,
                   ),
@@ -1131,9 +1180,23 @@ class _ParserPageState extends State<ParserPage> {
               ],
             ),
           ),
-          TextButton(
-            onPressed: _douyinAuthBusy ? null : _logoutDouyin,
-            child: const Text('退出'),
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextButton(
+                onPressed: _douyinAuthBusy || _resolving || _saving
+                    ? null
+                    : () => _requestDouyinLogin(fromError: false),
+                child: Text(_douyinLoggedIn ? '刷新会话' : '登录抖音'),
+              ),
+              if (_douyinLoggedIn)
+                TextButton(
+                  onPressed: _douyinAuthBusy || _resolving || _saving
+                      ? null
+                      : _logoutDouyin,
+                  child: const Text('退出'),
+                ),
+            ],
           ),
         ],
       ),
@@ -1142,6 +1205,33 @@ class _ParserPageState extends State<ParserPage> {
 
   Widget _buildMediaCard(BuildContext context, MediaInfo media) {
     final kinds = media.availableKinds;
+    if (kinds.isEmpty) {
+      final source = _resolvedSource;
+      return LangbaiCard(
+        child: Padding(
+          padding: const EdgeInsets.all(22),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _MediaDetails(media: media),
+              const SizedBox(height: 12),
+              for (final message in media.warnings) Text(message),
+              if (source != null &&
+                  (source.scheme == 'https' || source.scheme == 'http') &&
+                  source.host.isNotEmpty &&
+                  source.userInfo.isEmpty) ...[
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  onPressed: () => _openSource(source),
+                  icon: const Icon(Icons.open_in_new_rounded),
+                  label: const Text('打开原帖'),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
     final options = media.options
         .where((option) => option.kind == _kind)
         .toList();
@@ -1312,6 +1402,18 @@ class _ParserPageState extends State<ParserPage> {
         ),
       ),
     );
+  }
+
+  Future<void> _openSource(Uri source) async {
+    try {
+      if (await launchUrl(source, mode: LaunchMode.externalApplication)) return;
+    } on Exception {
+      // Some platforms do not have an external browser configured.
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('无法打开原帖，可复制上方链接到浏览器打开。')));
   }
 }
 
@@ -1637,7 +1739,9 @@ class _MediaDetails extends StatelessWidget {
               ),
             _Meta(
               icon: Icons.layers_outlined,
-              text: '${media.options.length} 个资源',
+              text: media.options.isEmpty
+                  ? '无可下载资源'
+                  : '${media.options.length} 个资源',
             ),
           ],
         ),
