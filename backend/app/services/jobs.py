@@ -35,6 +35,7 @@ from app.services.extractor import (
     DownloadSpec,
     ResolverService,
     SafeYoutubeDL,
+    _is_tiktok_url,
     temporary_bilibili_cookie_file,
     temporary_douyin_cookie_file,
     temporary_netscape_cookie_file,
@@ -460,7 +461,7 @@ def _run_ytdlp_worker(
         with cookie_context as cookie_file:
             if cookie_file:
                 options["cookiefile"] = cookie_file
-            max_attempts = 3 if "tiktok.com" in source_url.lower() else 1
+            max_attempts = 3 if _is_tiktok_url(source_url) else 1
             for attempt in range(max_attempts):
                 try:
                     with SafeYoutubeDL(

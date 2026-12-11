@@ -199,6 +199,11 @@ def _is_douyin_url(value: str) -> bool:
     return hostname in _DOUYIN_HOSTS or hostname.endswith(".douyin.com")
 
 
+def _is_tiktok_url(value: str) -> bool:
+    hostname = (urlparse(value).hostname or "").lower()
+    return hostname == "tiktok.com" or hostname.endswith(".tiktok.com")
+
+
 def _host_matches_domain(hostname: str, domain: str) -> bool:
     clean_domain = domain.lstrip(".").lower()
     return bool(clean_domain) and (
@@ -1819,7 +1824,7 @@ class ResolverService:
             else temporary_bilibili_cookie_file(cookie_header)
         )
         with cookie_context as cookie_file:
-            max_attempts = 3 if "tiktok.com" in url.lower() else 1
+            max_attempts = 3 if _is_tiktok_url(url) else 1
             raw_info = None
             for attempt in range(max_attempts):
                 try:
