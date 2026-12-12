@@ -316,7 +316,7 @@ jobs:
           python scripts/create_update_manifest.py
           --version "$RELEASE_VERSION"
           --repository "$GITHUB_REPOSITORY"
-          --notes "1.2.1：彻底优化 iOS IPA 巨魔商店/签名工具永久安装兼容性（瘦身至 25 MB、文件条目锐减 88%、全量 thin arm64 与统一 ad-hoc 签名、标准 ZIP）；应用内设置、关于及更新弹窗新增一键直达 GitHub Releases 下载安装包入口。"
+          --notes "1.2.2：修复抖音单图/图文作品解析误报“抖音未公开返回该作品”的问题（iOS / Windows / Android 全端同步修复），优先提取高清无水印 JPEG 原图与原声音乐 MP3，并增强 iOS 图片保存到系统相册的格式兼容。"
           --assets release-assets
           --output release-assets/update-manifest.json
       - name: Publish GitHub Release

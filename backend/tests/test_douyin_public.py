@@ -31,7 +31,16 @@ def service():
     resolver.shutdown()
 
 
-def install(monkeypatch, service, *, source, html=SHELL, response=None):
+def install(
+    monkeypatch,
+    service,
+    *,
+    source,
+    html=SHELL,
+    response=None,
+    retry_response=None,
+    ssr_html=SHELL,
+):
     calls = []
 
     def fetch(url, cookie=None):
@@ -42,14 +51,18 @@ def install(monkeypatch, service, *, source, html=SHELL, response=None):
                 return SHARE, html
             assert "/share/" in url
             return url, html
-        assert len(calls) == 2
+        assert len(calls) in (2, 3)
         assert urlsplit(url).hostname == "www.iesdouyin.com"
         assert urlsplit(url).path == "/web/api/v2/aweme/slidesinfo/"
         assert parse_qs(urlsplit(url).query)["aweme_ids"] == [f"[{POST}]"]
         assert cookie is None
-        return url, json.dumps(response)
+        payload = response if len(calls) == 2 else (
+            response if retry_response is None else retry_response
+        )
+        return url, json.dumps(payload)
 
     monkeypatch.setattr(service, "_fetch_douyin_page", fetch)
+    monkeypatch.setattr(service, "_fetch_douyin_video_ssr", lambda _vid: ssr_html)
     monkeypatch.setattr(extractor, "validate_public_url", lambda url, _fake: url)
     return calls
 
@@ -368,3 +381,145 @@ def test_netscape_cookies_are_strictly_scoped_to_target_domain():
     assert "SAPISID\tyt-secret" in yt_only
     assert "dy-secret" not in yt_only
     assert "evil.example" not in yt_only
+
+
+def test_douyin_note_recovers_via_slidesinfo_mobile_params_when_reason_8(
+    monkeypatch, service
+):
+    webp_url = "https://p26-sign.douyinpic.com/tos/img~tplv-dy-lqen-new:1440:1920:q80.webp"
+    jpeg_url = "https://p26-sign.douyinpic.com/tos/img~tplv-dy-lqen-new:1440:1920:q80.jpeg"
+    water_url = "https://p26-sign.douyinpic.com/tos/img~tplv-dy-lqen-new-water:1440:1920:q80.jpeg"
+    bgm_url = "https://sf11-cdn-tos.douyinstatic.com/obj/ies-music/7381756789089372965.mp3"
+    calls = install(
+        monkeypatch,
+        service,
+        source=NOTE,
+        response={
+            "status_code": 0,
+            "aweme_details": None,
+            "filter_list": [{"aweme_id": POST, "reason": 8}],
+        },
+        retry_response={
+            "status_code": 0,
+            "filter_list": [],
+            "aweme_details": [
+                {
+                    "aweme_id": POST,
+                    "aweme_type": 68,
+                    "desc": "单图图文作品",
+                    "author": {"nickname": "说 猎哪了"},
+                    "images": [
+                        {
+                            "url_list": [webp_url, jpeg_url],
+                            "download_url_list": [water_url],
+                        }
+                    ],
+                    "music": {"title": "原声歌曲", "play_url": {"url_list": [bgm_url]}},
+                }
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        service, "_fetch_douyin_video_ssr", lambda _vid: pytest.fail("should not need SSR")
+    )
+    entry = service._resolve_douyin_share(NOTE)
+    assert len(calls) == 3
+    retry_qs = parse_qs(urlsplit(calls[2][0]).query)
+    assert retry_qs["aid"] == ["1128"]
+    assert "request_source" not in retry_qs
+    assert entry.media.source_url == NOTE
+    assert entry.media.title == "单图图文作品"
+    assert entry.specs["image:1"].direct_url == jpeg_url
+    assert entry.specs["audio:douyin-music"].direct_url == bgm_url
+
+
+def test_douyin_note_recovers_via_video_ssr_when_slidesinfo_returns_filter_reason_8(
+    monkeypatch, service
+):
+    webp_url = "https://p26-sign.douyinpic.com/tos/img~tplv-dy-lqen-new:1440:1920:q80.webp"
+    jpeg_url = "https://p26-sign.douyinpic.com/tos/img~tplv-dy-lqen-new:1440:1920:q80.jpeg"
+    water_url = "https://p26-sign.douyinpic.com/tos/img~tplv-dy-lqen-new-water:1440:1920:q80.jpeg"
+    bgm_url = "https://sf11-cdn-tos.douyinstatic.com/obj/ies-music/7381756789089372965.mp3"
+    ssr_router = {
+        "loaderData": {
+            "video_(id)/page": {
+                "videoInfoRes": {
+                    "item_list": [
+                        {
+                            "aweme_id": POST,
+                            "aweme_type": 2,
+                            "desc": "单图图文作品",
+                            "author": {"nickname": "测试作者"},
+                            "images": [
+                                {
+                                    "url_list": [webp_url, jpeg_url],
+                                    "download_url_list": [water_url],
+                                }
+                            ],
+                            "music": {"title": "原声歌曲"},
+                            "video": {
+                                "play_addr": {
+                                    "uri": bgm_url,
+                                    "url_list": [
+                                        f"https://aweme.snssdk.com/aweme/v1/playwm/?video_id={bgm_url}&ratio=720p"
+                                    ],
+                                }
+                            },
+                        }
+                    ],
+                    "filter_list": [],
+                }
+            }
+        }
+    }
+    ssr_html = f"<html><script>window._ROUTER_DATA={json.dumps(ssr_router)};</script></html>"
+    install(
+        monkeypatch,
+        service,
+        source=NOTE,
+        response={
+            "status_code": 0,
+            "aweme_details": None,
+            "filter_list": [{"aweme_id": POST, "reason": 8}],
+        },
+        ssr_html=ssr_html,
+    )
+    entry = service._resolve_douyin_share(NOTE)
+    assert entry.media.source_url == NOTE
+    assert entry.media.title == "单图图文作品"
+    assert entry.media.creator == "测试作者"
+    assert entry.specs["image:1"].direct_url == jpeg_url
+    assert webp_url in entry.specs["image:1"].fallback_urls
+    assert water_url not in entry.specs["image:1"].fallback_urls
+    assert entry.specs["audio:douyin-music"].direct_url == bgm_url
+    assert all(o.kind.value != "video" for o in entry.media.options)
+
+
+def test_douyin_ssr_terminal_filter_list_raises_unavailable_without_ytdlp(
+    monkeypatch, service
+):
+    ssr_router = {
+        "loaderData": {
+            "video_(id)/page": {
+                "videoInfoRes": {
+                    "item_list": [],
+                    "filter_list": [
+                        {"aweme_id": POST, "filter_reason": "SYSTEM_ITEM_NOT_EXIST"}
+                    ],
+                }
+            }
+        }
+    }
+    ssr_html = f"<html><script>window._ROUTER_DATA={json.dumps(ssr_router)};</script></html>"
+    install(
+        monkeypatch,
+        service,
+        source=NOTE,
+        response={"status_code": 0, "filter_list": [{"aweme_id": POST, "reason": 8}]},
+        ssr_html=ssr_html,
+    )
+    monkeypatch.setattr(
+        service, "_resolve_with_ytdlp", lambda *_: pytest.fail("unexpected fallback")
+    )
+    with pytest.raises(yt_dlp.utils.DownloadError, match="未公开返回"):
+        asyncio.run(service.resolve(NOTE))

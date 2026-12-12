@@ -67,6 +67,9 @@ class MainActivity : FlutterActivity() {
     @Volatile
     private var engineReady = false
 
+    @Volatile
+    private var iesdouyinTtwid: Pair<String, Long>? = null
+
     private val engineRepairAttempted = AtomicBoolean(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -1412,20 +1415,84 @@ class MainActivity : FlutterActivity() {
 
     private class PublicPostUnavailable(message: String = "抖音未公开返回该作品。") : RuntimeException(message)
 
-    private fun fetchPublicPage(url: String, ua: String, allowed: (String) -> Boolean): Pair<String, String> {
+    private fun recordIesdouyinTtwid(url: String, connection: HttpURLConnection): String? {
+        val host = runCatching { URL(url).host.lowercase() }.getOrDefault("")
+        if (host != "iesdouyin.com" && !host.endsWith(".iesdouyin.com")) return null
+        val cookieHeaders = connection.headerFields.entries
+            .filter { it.key.equals("Set-Cookie", ignoreCase = true) }
+            .flatMap { it.value.orEmpty() }
+        for (raw in cookieHeaders) {
+            val pair = raw.substringBefore(';').trim()
+            if (pair.startsWith("ttwid=")) {
+                val value = pair.removePrefix("ttwid=").trim()
+                if (value.isNotEmpty() && value.length <= 512 && !value.contains('\r') && !value.contains('\n')) {
+                    iesdouyinTtwid = value to System.currentTimeMillis()
+                    return value
+                }
+            }
+        }
+        return null
+    }
+
+    private fun getIesdouyinTtwid(ua: String): String? {
+        val cached = iesdouyinTtwid
+        if (cached != null && System.currentTimeMillis() - cached.second < 1_200_000L) {
+            return cached.first
+        }
+        val connection = URL("https://www.iesdouyin.com/").openConnection() as HttpURLConnection
+        return try {
+            connection.requestMethod = "HEAD"
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 10_000
+            connection.readTimeout = 10_000
+            connection.setRequestProperty("User-Agent", ua)
+            connection.responseCode
+            recordIesdouyinTtwid("https://www.iesdouyin.com/", connection)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun fetchPublicPage(
+        url: String,
+        ua: String,
+        allowed: (String) -> Boolean,
+    ): Pair<String, String> = fetchPublicPage(url, ua, null, allowed)
+
+    private fun fetchPublicPage(
+        url: String,
+        ua: String,
+        extraCookie: String?,
+        allowed: (String) -> Boolean,
+    ): Pair<String, String> {
         var current = url
+        var cookieForHost = extraCookie
         repeat(6) {
-            require(URL(current).protocol == "https" && allowed(current)) { "公开分享页跳转到了未受支持的站点" }
-            val connection = URL(current).openConnection() as HttpURLConnection
+            val parsed = URL(current)
+            require(parsed.protocol == "https" && allowed(current)) { "公开分享页跳转到了未受支持的站点" }
+            val connection = parsed.openConnection() as HttpURLConnection
             try {
                 connection.instanceFollowRedirects = false
                 connection.connectTimeout = 15_000
                 connection.readTimeout = 15_000
                 connection.setRequestProperty("User-Agent", ua)
+                if (!cookieForHost.isNullOrBlank()) {
+                    val host = parsed.host.lowercase()
+                    if (host == "iesdouyin.com" || host.endsWith(".iesdouyin.com")) {
+                        connection.setRequestProperty("Cookie", cookieForHost)
+                    }
+                }
                 val status = connection.responseCode
+                recordIesdouyinTtwid(current, connection)
                 if (status in setOf(301, 302, 303, 307, 308)) {
                     val next = connection.getHeaderField("Location") ?: error("分享链接跳转无目标")
-                    current = URL(URL(current), next).toString()
+                    val resolvedNext = URL(parsed, next)
+                    if (!resolvedNext.host.equals(parsed.host, ignoreCase = true)) {
+                        cookieForHost = null
+                    }
+                    current = resolvedNext.toString()
                 } else {
                     require(status in 200..299) { "公开分享页返回 $status" }
                     return current to connection.inputStream.use(::readLimitedHtml)
@@ -1435,6 +1502,17 @@ class MainActivity : FlutterActivity() {
             }
         }
         error("分享链接跳转次数过多")
+    }
+
+    private fun fetchDouyinVideoSsr(videoId: String): String {
+        val ttwid = getIesdouyinTtwid(DOUYIN_MOBILE_USER_AGENT)
+        val cookie = ttwid?.let { "ttwid=$it" }
+        return fetchPublicPage(
+            "https://www.iesdouyin.com/share/video/$videoId/",
+            DOUYIN_MOBILE_USER_AGENT,
+            cookie,
+            ::isDouyinUrl,
+        ).second
     }
 
     private fun resolveDouyinShare(sourceUrl: String): Map<String, Any?> {
@@ -1448,14 +1526,52 @@ class MainActivity : FlutterActivity() {
                 fetchPublicPage("https://www.iesdouyin.com/share/$route/$videoId/", DOUYIN_MOBILE_USER_AGENT, ::isDouyinUrl).second
             }.getOrDefault("")
         }
-        val detail = PublicPostPages.douyinDetail(html, videoId) ?: run {
-            val api = "https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?aweme_ids=%5B$videoId%5D" +
+        var (parsedDetail, routerFiltered) = PublicPostPages.douyinRouterResult(html, videoId)
+        var slidesinfoFiltered = false
+        var captchaBlocked = false
+        if (parsedDetail == null && !routerFiltered) {
+            val primaryApi = "https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?aweme_ids=%5B$videoId%5D" +
                 if (route == "slides") "&request_source=200" else ""
-            val data = JSONObject(fetchPublicPage(api, DOUYIN_MOBILE_USER_AGENT, ::isDouyinUrl).second)
-            require(data.optInt("status_code", -1) == 0) { "抖音未提供该作品的公开数据" }
-            if (PublicPostPages.matchingItem(data.optJSONArray("filter_list"), videoId) != null) throw PublicPostUnavailable()
-            PublicPostPages.matchingItem(data.optJSONArray("aweme_details"), videoId)
-        } ?: error("抖音公开分享页未提供该作品，可检查链接或在原站确认可见性")
+            val retryApi = "https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?aweme_ids=%5B$videoId%5D" +
+                "&aid=1128&version_name=23.5.0&device_platform=android&os_version=2333"
+            for (api in listOf(primaryApi, retryApi)) {
+                val data = runCatching {
+                    JSONObject(fetchPublicPage(api, DOUYIN_MOBILE_USER_AGENT, ::isDouyinUrl).second)
+                }.getOrNull()
+                if (data != null && data.optInt("status_code", -1) == 0) {
+                    if (PublicPostPages.matchingItem(data.optJSONArray("filter_list"), videoId) != null) {
+                        slidesinfoFiltered = true
+                    } else {
+                        val candidate = PublicPostPages.matchingItem(data.optJSONArray("aweme_details"), videoId)
+                        if (candidate != null) {
+                            parsedDetail = candidate
+                            slidesinfoFiltered = false
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if (parsedDetail == null && !routerFiltered) {
+            val ssrHtml = runCatching { fetchDouyinVideoSsr(videoId) }.getOrDefault("")
+            if (ssrHtml.isNotEmpty()) {
+                val (ssrItem, ssrFiltered) = PublicPostPages.douyinRouterResult(ssrHtml, videoId)
+                if (ssrItem != null) {
+                    parsedDetail = ssrItem
+                } else if (ssrFiltered) {
+                    routerFiltered = true
+                } else if (PublicPostPages.isDouyinCaptchaHtml(ssrHtml)) {
+                    iesdouyinTtwid = null
+                    captchaBlocked = true
+                }
+            }
+        }
+        val detail = parsedDetail ?: when {
+            routerFiltered -> throw PublicPostUnavailable()
+            captchaBlocked -> error("抖音当前触发安全验证，请稍等片刻后重试")
+            slidesinfoFiltered -> throw PublicPostUnavailable()
+            else -> error("抖音公开分享页未提供该作品，可检查链接或在原站确认可见性")
+        }
         val status = detail.optJSONObject("status")
         if (listOf("is_private", "is_delete", "is_prohibited", "self_see").any { status?.optBoolean(it) == true }) throw PublicPostUnavailable()
         val canonical = PublicPostPages.douyinCanonical(detail, videoId, route)
@@ -1579,11 +1695,8 @@ class MainActivity : FlutterActivity() {
             }
         }
         val music = detail.optJSONObject("music")
-        val musicUrl = firstHttpUrl(music?.optJSONObject("play_url")?.optJSONArray("url_list"))
-            ?: if (canonical.contains("/note/") || imageCount > 0) {
-                firstHttpUrl(video.optJSONObject("play_addr")?.optJSONArray("url_list"))
-                    ?.takeIf { Uri.parse(it).path.orEmpty().lowercase().endsWith(".mp3") }
-            } else null
+        val isGallery = canonical.contains("/note/") || imageCount > 0
+        val musicUrl = PublicPostPages.extractDouyinGalleryAudioUrl(music, video, isGallery)
         if (musicUrl != null) {
             val audioExt = extensionFromUrl(musicUrl, "mp3").takeIf { it in AUDIO_EXTENSIONS } ?: "mp3"
             val musicTitle = music?.let { text(it, "title") }?.take(24)
@@ -1616,15 +1729,15 @@ class MainActivity : FlutterActivity() {
         if (images != null) {
             for (index in 0 until images.length()) {
                 val image = images.optJSONObject(index) ?: continue
-                val imageUrl = firstHttpUrl(
-                    image.optJSONArray("url_list") ?: image.optJSONArray("download_url_list"),
-                ) ?: continue
+                val (imageUrl, imageFallback) = PublicPostPages.selectDouyinImageUrls(image)
+                if (imageUrl == null) continue
                 val id = "image:${index + 1}"
                 val extension = extensionFromUrl(imageUrl, "jpg")
                 specs[id] = LocalOption(
                     "image",
                     extension,
                     directUrl = imageUrl,
+                    fallbackUrl = imageFallback,
                     headers = douyinHeaders,
                 )
                 options += optionMap(
