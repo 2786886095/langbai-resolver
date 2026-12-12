@@ -25,6 +25,7 @@ from bs4 import BeautifulSoup
 from app.models import AssetKind, MediaInfo, MediaOption
 from app.services import x_public_media
 from app.services.security import (
+    UnsafeUrlError,
     guarded_dns_resolution,
     read_limited,
     stream_public_response,
@@ -596,6 +597,7 @@ class ResolverService:
         self._cache: dict[str, ResolvedEntry] = {}
         self._source_cache: dict[str, str] = {}
         self._cache_lock = RLock()
+        self._iesdouyin_ttwid: tuple[str, float] | None = None
         self._executor = ThreadPoolExecutor(
             max_workers=max(2, settings.max_concurrent_jobs * 2),
             thread_name_prefix="langbai-resolver",
@@ -1299,6 +1301,24 @@ class ResolverService:
     def _douyin_content_kind(value: str) -> str:
         return "note" if re.search(r"/(?:note|slides)/", urlparse(value).path) else "video"
 
+    def _record_iesdouyin_ttwid(self, value: str | None) -> str | None:
+        if not value or any(ch in value for ch in ("\r", "\n", ";")) or len(value) > 512:
+            return None
+        with self._cache_lock:
+            self._iesdouyin_ttwid = (value, time.monotonic())
+        return value
+
+    def _get_cached_iesdouyin_ttwid(self) -> str | None:
+        with self._cache_lock:
+            cached = self._iesdouyin_ttwid
+        if cached and (time.monotonic() - cached[1]) < 1200.0:
+            return cached[0]
+        return None
+
+    def _clear_iesdouyin_ttwid(self) -> None:
+        with self._cache_lock:
+            self._iesdouyin_ttwid = None
+
     def _fetch_douyin_page(
         self, url: str, cookie_header: str | None = None
     ) -> tuple[str, str]:
@@ -1327,7 +1347,106 @@ class ResolverService:
                 response.raise_for_status()
                 encoding = response.encoding or "utf-8"
                 body = read_limited(response, self._settings.max_html_bytes)
-                return str(response.url), body.decode(encoding, errors="replace")
+                final_url = str(response.url)
+                final_host = (urlparse(final_url).hostname or "").lower()
+                if final_host == "iesdouyin.com" or final_host.endswith(".iesdouyin.com"):
+                    self._record_iesdouyin_ttwid(
+                        response.cookies.get("ttwid") or client.cookies.get("ttwid")
+                    )
+                return final_url, body.decode(encoding, errors="replace")
+
+    def _fetch_douyin_video_ssr(self, video_id: str) -> str:
+        def validate_douyin_redirect(candidate: str) -> None:
+            hostname = (urlparse(candidate).hostname or "").lower()
+            if hostname not in _DOUYIN_HOSTS and not hostname.endswith(".douyin.com"):
+                raise ValueError("抖音分享页跳转到了未知站点")
+
+        with httpx.Client(
+            headers={"User-Agent": _DOUYIN_MOBILE_USER_AGENT},
+            timeout=20,
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            ttwid = self._get_cached_iesdouyin_ttwid()
+            if not ttwid:
+                with contextlib.suppress(UnsafeUrlError, httpx.RequestError):
+                    with stream_public_response(
+                        client,
+                        "HEAD",
+                        "https://www.iesdouyin.com/",
+                        allow_fake_ip_dns=self._settings.allow_fake_ip_dns,
+                        max_redirects=0,
+                    ):
+                        pass
+                ttwid = self._record_iesdouyin_ttwid(client.cookies.get("ttwid"))
+            target = f"https://www.iesdouyin.com/share/video/{video_id}/"
+            with stream_public_response(
+                client,
+                "GET",
+                target,
+                headers={"Cookie": f"ttwid={ttwid}"} if ttwid else None,
+                allow_fake_ip_dns=self._settings.allow_fake_ip_dns,
+                max_redirects=self._settings.max_redirects,
+                redirect_validator=validate_douyin_redirect,
+            ) as response:
+                response.raise_for_status()
+                encoding = response.encoding or "utf-8"
+                body = read_limited(response, self._settings.max_html_bytes)
+                self._record_iesdouyin_ttwid(
+                    response.cookies.get("ttwid") or client.cookies.get("ttwid")
+                )
+                return body.decode(encoding, errors="replace")
+
+    @staticmethod
+    def _extract_douyin_router_item(
+        html: str, video_id: str
+    ) -> tuple[dict[str, Any] | None, bool]:
+        soup = BeautifulSoup(html or "", "html.parser")
+
+        def matching(items: object) -> dict[str, Any] | None:
+            return (
+                next(
+                    (
+                        v
+                        for v in items
+                        if isinstance(v, dict) and str(v.get("aweme_id")) == video_id
+                    ),
+                    None,
+                )
+                if isinstance(items, list)
+                else None
+            )
+
+        filtered = False
+        for script in soup.find_all("script"):
+            script_text = script.string or script.get_text()
+            marker = re.match(r"\s*window\s*\.\s*_ROUTER_DATA\s*=\s*", script_text)
+            if not marker:
+                continue
+            try:
+                router, _ = json.JSONDecoder().raw_decode(script_text[marker.end() :])
+            except json.JSONDecodeError:
+                continue
+            loader = router.get("loaderData") if isinstance(router, dict) else None
+            for page in loader.values() if isinstance(loader, dict) else ():
+                if not isinstance(page, dict):
+                    continue
+                for field in ("videoInfoRes", "noteInfoRes"):
+                    info = page.get(field)
+                    if not isinstance(info, dict):
+                        continue
+                    item = matching(info.get("item_list"))
+                    if item:
+                        return item, False
+                    if matching(info.get("filter_list")):
+                        filtered = True
+        return None, filtered
+
+    @staticmethod
+    def _is_douyin_captcha_html(html: str) -> bool:
+        return bool(html) and "_ROUTER_DATA" not in html and (
+            "验证码中间页" in html or "captcha" in html.lower()
+        )
 
     def _resolve_douyin_share(
         self, url: str, cookie_header: str | None = None
@@ -1361,7 +1480,6 @@ class ResolverService:
                 landing_html = ""
             except (httpx.RequestError, ValueError):
                 landing_html = ""
-        soup = BeautifulSoup(landing_html or "", "html.parser")
 
         def matching(items):
             return next(
@@ -1369,45 +1487,69 @@ class ResolverService:
                 None,
             ) if isinstance(items, list) else None
 
-        item = None
-        for script in soup.find_all("script"):
-            script_text = script.string or script.get_text()
-            marker = re.match(r"\s*window\s*\.\s*_ROUTER_DATA\s*=\s*", script_text)
-            if not marker:
-                continue
-            try:
-                router, _ = json.JSONDecoder().raw_decode(script_text[marker.end():])
-            except json.JSONDecodeError:
-                continue
-            loader = router.get("loaderData") if isinstance(router, dict) else None
-            for page in loader.values() if isinstance(loader, dict) else ():
-                for field in ("videoInfoRes", "noteInfoRes"):
-                    info = page.get(field) if isinstance(page, dict) else None
-                    item = matching(info.get("item_list")) if isinstance(info, dict) else None
-                    if item:
-                        break
-                if item:
-                    break
-            if item:
-                break
-        if not item:
+        item, router_filtered = self._extract_douyin_router_item(
+            landing_html or "", video_id
+        )
+        slidesinfo_filtered = False
+        captcha_blocked = False
+        if not item and not router_filtered:
             # Current share pages often render only a shell; the public page
-            # loads its post by ID from this first-party JSON resource.
-            params = {"aweme_ids": f"[{video_id}]"}
+            # loads its post by ID from this first-party JSON resource. Single-
+            # image graphic notes can return filter_list reason=8 for
+            # request_source=200 yet return full aweme_details when queried
+            # without request_source using Douyin's mobile client parameters.
+            primary_params = {"aweme_ids": f"[{video_id}]"}
             if content_kind == "note":
                 # This is the request made by the public slides page itself.
-                params["request_source"] = "200"
-            query = urlencode(params)
-            _, raw = self._fetch_douyin_page(
-                f"https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?{query}"
-            )
-            data = json.loads(raw)
-            if not isinstance(data, dict) or data.get("status_code") != 0:
-                raise ValueError("抖音公开分享接口暂未返回作品详情")
-            if matching(data.get("filter_list")):
-                raise yt_dlp.utils.DownloadError("抖音未公开返回该作品，无法获取可保存的媒体")
-            item = matching(data.get("aweme_details"))
+                primary_params["request_source"] = "200"
+            retry_params = {
+                "aweme_ids": f"[{video_id}]",
+                "aid": "1128",
+                "version_name": "23.5.0",
+                "device_platform": "android",
+                "os_version": "2333",
+            }
+            for params in (primary_params, retry_params):
+                query = urlencode(params)
+                try:
+                    _, raw = self._fetch_douyin_page(
+                        f"https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?{query}"
+                    )
+                    data = json.loads(raw)
+                except (httpx.HTTPError, json.JSONDecodeError, ValueError):
+                    data = None
+                if isinstance(data, dict) and data.get("status_code") == 0:
+                    if matching(data.get("filter_list")):
+                        slidesinfo_filtered = True
+                    else:
+                        item = matching(data.get("aweme_details"))
+                        if item:
+                            slidesinfo_filtered = False
+                            break
+        if not item and not router_filtered:
+            # Single-image / graphic notes often receive filter_list reason=8
+            # from slidesinfo even while public; /share/video/<id>/ with an
+            # anonymous iesdouyin ttwid cookie serves full SSR _ROUTER_DATA.
+            try:
+                ssr_html = self._fetch_douyin_video_ssr(video_id)
+            except (httpx.HTTPError, ValueError):
+                ssr_html = ""
+            if ssr_html:
+                item, ssr_filtered = self._extract_douyin_router_item(
+                    ssr_html, video_id
+                )
+                if ssr_filtered:
+                    router_filtered = True
+                elif not item and self._is_douyin_captcha_html(ssr_html):
+                    self._clear_iesdouyin_ttwid()
+                    captcha_blocked = True
         if not item:
+            if router_filtered:
+                raise yt_dlp.utils.DownloadError("抖音未公开返回该作品，无法获取可保存的媒体")
+            if captcha_blocked:
+                raise ValueError("抖音当前触发安全验证，请稍等片刻后重试")
+            if slidesinfo_filtered:
+                raise yt_dlp.utils.DownloadError("抖音未公开返回该作品，无法获取可保存的媒体")
             raise ValueError("抖音公开分享页没有返回对应作品")
         status = item.get("status")
         if isinstance(status, dict) and any(
@@ -1635,11 +1777,25 @@ class ResolverService:
         music = item.get("music") if isinstance(item.get("music"), dict) else {}
         audio_urls = urls_for(music.get("play_url"), "url_list")
         if not audio_urls and gallery:
-            audio_urls = [
-                u
-                for u in urls_for(video.get("play_addr"), "url_list")
-                if urlparse(u).path.lower().endswith((".mp3", ".m4a", ".aac"))
-            ]
+            play_addr = video.get("play_addr") if isinstance(video.get("play_addr"), dict) else {}
+            candidate_audio: list[str] = []
+            uri = str(play_addr.get("uri") or "").strip()
+            if uri.startswith(("https://", "http://")):
+                candidate_audio.append(uri)
+            for candidate in urls_for(play_addr, "url_list"):
+                candidate_audio.append(candidate)
+                embedded = str(
+                    (parse_qs(urlparse(candidate).query).get("video_id") or [""])[0]
+                ).strip()
+                if embedded.startswith(("https://", "http://")):
+                    candidate_audio.append(embedded)
+            audio_urls = list(
+                dict.fromkeys(
+                    u
+                    for u in candidate_audio
+                    if urlparse(u).path.lower().endswith((".mp3", ".m4a", ".aac", ".ogg", ".wav"))
+                )
+            )
         if audio_urls:
             audio_ext = urlparse(audio_urls[0]).path.rsplit(".", 1)[-1].lower()
             if audio_ext not in {"mp3", "m4a", "aac", "ogg", "wav"}:
@@ -1671,10 +1827,20 @@ class ResolverService:
         if cover_url and specs and not images:
             image_sources.append(("cover", cover_url, tuple(cover_urls[1:])))
         for index, image in enumerate(images, start=1):
-            urls = urls_for(image, "url_list", "download_url_list")
-            if urls:
-                cover_url = cover_url or urls[0]
-                image_sources.append((str(index), urls[0], tuple(urls[1:])))
+            raw_urls = urls_for(image, "url_list", "download_url_list")
+            if raw_urls:
+                clean_urls = [
+                    u for u in raw_urls if "-water:" not in u and "watermark=1" not in u
+                ]
+                pool = clean_urls or raw_urls
+                preferred = [
+                    u
+                    for u in pool
+                    if urlparse(u).path.rsplit(".", 1)[-1].lower() in {"jpeg", "jpg", "png"}
+                ]
+                ordered = preferred + [u for u in pool if u not in preferred]
+                cover_url = cover_url or ordered[0]
+                image_sources.append((str(index), ordered[0], tuple(ordered[1:])))
         for label, image_url, img_fallbacks in image_sources:
             extension = urlparse(image_url).path.rsplit(".", 1)[-1].lower()
             if extension not in {"jpg", "jpeg", "png", "webp", "avif"}:

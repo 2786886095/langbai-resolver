@@ -1539,23 +1539,46 @@ import UniformTypeIdentifiers
     }
 
     let save = {
-      PHPhotoLibrary.shared().performChanges {
-        if mediaType == "video" {
-          PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
-        } else {
-          PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: fileURL)
-        }
-      } completionHandler: { success, error in
-        DispatchQueue.main.async {
-          if success {
-            completion(nil)
+      let performDirectSave: (@escaping (Bool, Error?) -> Void) -> Void = { done in
+        PHPhotoLibrary.shared().performChanges {
+          if mediaType == "video" {
+            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
           } else {
-            completion(error ?? NSError(
-              domain: "com.langbai.resolver",
-              code: 21,
-              userInfo: [NSLocalizedDescriptionKey: "系统相册不支持该媒体格式"]
-            ))
+            PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: fileURL)
           }
+        } completionHandler: { success, error in
+          done(success, error)
+        }
+      }
+      performDirectSave { success, error in
+        if success {
+          DispatchQueue.main.async { completion(nil) }
+          return
+        }
+        if mediaType == "image", let uiImage = UIImage(contentsOfFile: fileURL.path) {
+          PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.creationRequestForAsset(from: uiImage)
+          } completionHandler: { fallbackSuccess, fallbackError in
+            DispatchQueue.main.async {
+              if fallbackSuccess {
+                completion(nil)
+              } else {
+                completion(fallbackError ?? error ?? NSError(
+                  domain: "com.langbai.resolver",
+                  code: 21,
+                  userInfo: [NSLocalizedDescriptionKey: "系统相册不支持该媒体格式"]
+                ))
+              }
+            }
+          }
+          return
+        }
+        DispatchQueue.main.async {
+          completion(error ?? NSError(
+            domain: "com.langbai.resolver",
+            code: 21,
+            userInfo: [NSLocalizedDescriptionKey: "系统相册不支持该媒体格式"]
+          ))
         }
       }
     }

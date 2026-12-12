@@ -28,17 +28,92 @@ internal object PublicPostPages {
         if (rows != null) for (i in 0 until rows.length()) rows.optJSONObject(i)?.let { yield(it) }
     }
 
-    fun douyinDetail(html: String, id: String): JSONObject? {
-        val match = router.find(html) ?: return null
+    fun douyinRouterResult(html: String, id: String): Pair<JSONObject?, Boolean> {
+        val match = router.find(html) ?: return null to false
         val data = runCatching { JSONTokener(html.substring(match.range.last + 1)).nextValue() as? JSONObject }.getOrNull()
-        val loaders = data?.optJSONObject("loaderData") ?: return null
+        val loaders = data?.optJSONObject("loaderData") ?: return null to false
+        var filtered = false
         for (key in loaders.keys().asSequence().filterIsInstance<String>()) {
             for (field in listOf("videoInfoRes", "noteInfoRes")) {
-                val entries = loaders.optJSONObject(key)?.optJSONObject(field)?.optJSONArray("item_list")
-                matchingItem(entries, id)?.let { return it }
+                val info = loaders.optJSONObject(key)?.optJSONObject(field) ?: continue
+                matchingItem(info.optJSONArray("item_list"), id)?.let { return it to false }
+                if (matchingItem(info.optJSONArray("filter_list"), id) != null) {
+                    filtered = true
+                }
             }
         }
-        return null
+        return null to filtered
+    }
+
+    fun douyinDetail(html: String, id: String): JSONObject? = douyinRouterResult(html, id).first
+
+    fun isDouyinCaptchaHtml(html: String): Boolean =
+        html.isNotEmpty() && !html.contains("_ROUTER_DATA") &&
+            (html.contains("验证码中间页") || html.lowercase().contains("captcha"))
+
+    fun selectDouyinImageUrls(image: JSONObject): Pair<String?, String?> {
+        val rawUrls = linkedSetOf<String>()
+        for (field in listOf("url_list", "download_url_list")) {
+            val arr = image.optJSONArray(field) ?: continue
+            for (i in 0 until arr.length()) {
+                val candidate = (arr.opt(i) as? String)?.trim().orEmpty()
+                if (candidate.startsWith("http://") || candidate.startsWith("https://")) {
+                    rawUrls += candidate
+                }
+            }
+        }
+        if (rawUrls.isEmpty()) return null to null
+        val clean = rawUrls.filter { !it.contains("-water:") && !it.contains("watermark=1") }
+        val pool = clean.ifEmpty { rawUrls.toList() }
+        val preferred = pool.filter { candidate ->
+            val path = runCatching { URI(candidate).path.orEmpty() }.getOrDefault("")
+            val ext = path.substringAfterLast('.', "").lowercase()
+            ext in setOf("jpeg", "jpg", "png")
+        }
+        val ordered = preferred + pool.filterNot { it in preferred }
+        val primary = ordered.first()
+        val fallback = ordered.drop(1).firstOrNull { it != primary }
+        return primary to fallback
+    }
+
+    fun extractDouyinGalleryAudioUrl(music: JSONObject?, video: JSONObject?, gallery: Boolean): String? {
+        val musicList = music?.optJSONObject("play_url")?.optJSONArray("url_list")
+        if (musicList != null) {
+            for (i in 0 until musicList.length()) {
+                val u = (musicList.opt(i) as? String)?.trim().orEmpty()
+                if (u.startsWith("http://") || u.startsWith("https://")) return u
+            }
+        }
+        if (!gallery) return null
+        val playAddr = video?.optJSONObject("play_addr") ?: return null
+        val audioExts = setOf("mp3", "m4a", "aac", "ogg", "wav")
+        val candidates = mutableListOf<String>()
+        val uri = playAddr.optString("uri").trim()
+        if (uri.startsWith("http://") || uri.startsWith("https://")) {
+            candidates += uri
+        }
+        val list = playAddr.optJSONArray("url_list")
+        if (list != null) {
+            for (i in 0 until list.length()) {
+                val u = (list.opt(i) as? String)?.trim().orEmpty()
+                if (!u.startsWith("http://") && !u.startsWith("https://")) continue
+                candidates += u
+                val query = runCatching { URI(u).rawQuery.orEmpty() }.getOrDefault("")
+                val embedded = query.split('&')
+                    .firstOrNull { it.startsWith("video_id=") }
+                    ?.substringAfter("video_id=")
+                    ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+                    .orEmpty()
+                    .trim()
+                if (embedded.startsWith("http://") || embedded.startsWith("https://")) {
+                    candidates += embedded
+                }
+            }
+        }
+        return candidates.firstOrNull { candidate ->
+            val path = runCatching { URI(candidate).path.orEmpty() }.getOrDefault("")
+            path.substringAfterLast('.', "").lowercase() in audioExts
+        }
     }
 
     fun matchingItem(rows: JSONArray?, id: String) = objects(rows).firstOrNull { it.optString("aweme_id") == id }

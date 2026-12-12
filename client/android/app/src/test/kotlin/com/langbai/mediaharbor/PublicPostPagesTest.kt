@@ -38,4 +38,26 @@ class PublicPostPagesTest {
         assertEquals(listOf(image), PublicPostPages.douyinPreviews(PublicPostPages.douyinImages(row)))
         assertEquals("https://www.douyin.com/video/123", PublicPostPages.douyinCanonical(JSONObject(), "123", "video"))
     }
+
+    @Test fun douyinRouterDetectsFilterListAndSelectsWatermarkFreeJpegAndGalleryBgm() {
+        val filteredHtml = """<script>window._ROUTER_DATA={"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_list":[],"filter_list":[{"aweme_id":"555","filter_reason":"SYSTEM_ITEM_NOT_EXIST"}]}}}};</script>"""
+        val (item, filtered) = PublicPostPages.douyinRouterResult(filteredHtml, "555")
+        assertNull(item)
+        assertTrue(filtered)
+        assertTrue(PublicPostPages.isDouyinCaptchaHtml("<html><title>验证码中间页</title></html>"))
+
+        val imageObj = JSONObject(
+            """{"url_list":["https://p26.douyinpic.com/a.webp","https://p26.douyinpic.com/a.jpeg"],"download_url_list":["https://p26.douyinpic.com/a~tplv-dy-lqen-new-water:1:2.jpeg"]}"""
+        )
+        val (primaryImg, fallbackImg) = PublicPostPages.selectDouyinImageUrls(imageObj)
+        assertEquals("https://p26.douyinpic.com/a.jpeg", primaryImg)
+        assertEquals("https://p26.douyinpic.com/a.webp", fallbackImg)
+
+        val bgmUrl = "https://sf11-cdn-tos.douyinstatic.com/obj/ies-music/7381756789089372965.mp3"
+        val videoObj = JSONObject(
+            """{"play_addr":{"uri":"$bgmUrl","url_list":["https://aweme.snssdk.com/aweme/v1/playwm/?video_id=$bgmUrl&ratio=720p"]}}"""
+        )
+        assertEquals(bgmUrl, PublicPostPages.extractDouyinGalleryAudioUrl(JSONObject(), videoObj, true))
+        assertNull(PublicPostPages.extractDouyinGalleryAudioUrl(JSONObject(), videoObj, false))
+    }
 }

@@ -27,6 +27,8 @@ from media_url_utils import (
 
 
 _CACHE: dict[str, dict[str, Any]] = {}
+_IESDOUYIN_TTWID: tuple[str, float] | None = None
+_IESDOUYIN_TTWID_TTL_SECONDS = 1200.0
 _IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp", "avif", "gif"}
 _AUDIO_EXTENSIONS = {"mp3", "m4a", "aac", "ogg", "opus", "wav", "flac"}
 _IOS_VIDEO_EXTENSIONS = {"mp4", "m4v", "mov"}
@@ -771,14 +773,83 @@ class _PublicPageRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+class _StopRedirect(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        return fp
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _record_iesdouyin_ttwid(jar: http.cookiejar.CookieJar) -> str | None:
+    global _IESDOUYIN_TTWID
+    for cookie in jar:
+        domain = (cookie.domain or "").lstrip(".").lower()
+        if (
+            cookie.name == "ttwid"
+            and cookie.value
+            and len(cookie.value) <= 512
+            and not any(ch in cookie.value for ch in ("\r", "\n", ";"))
+            and (domain == "iesdouyin.com" or domain.endswith(".iesdouyin.com"))
+        ):
+            _IESDOUYIN_TTWID = (cookie.value, time.monotonic())
+            return cookie.value
+    return None
+
+
+def _get_iesdouyin_ttwid(user_agent: str) -> str | None:
+    global _IESDOUYIN_TTWID
+    cached = _IESDOUYIN_TTWID
+    if cached and (time.monotonic() - cached[1]) < _IESDOUYIN_TTWID_TTL_SECONDS:
+        return cached[0]
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(jar),
+        _StopRedirect(),
+        urllib.request.HTTPSHandler(context=_SSL_CONTEXT),
+    )
+    request = urllib.request.Request(
+        "https://www.iesdouyin.com/",
+        headers={"User-Agent": user_agent},
+        method="HEAD",
+    )
+    with contextlib.suppress(OSError, RuntimeError):
+        with opener.open(request, timeout=10) as response:
+            response.read(256)
+    return _record_iesdouyin_ttwid(jar)
+
+
 def _fetch_public_page(url: str, allowed, user_agent: str) -> tuple[str, str]:
     if urllib.parse.urlsplit(url).scheme != "https" or not allowed(url):
         raise RuntimeError("不是支持的 HTTPS 分享链接")
+    jar = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(
-        _PublicPageRedirect(allowed), urllib.request.HTTPSHandler(context=_SSL_CONTEXT)
+        urllib.request.HTTPCookieProcessor(jar),
+        _PublicPageRedirect(allowed),
+        urllib.request.HTTPSHandler(context=_SSL_CONTEXT),
     )
     with opener.open(urllib.request.Request(url, headers={"User-Agent": user_agent}), timeout=15) as response:
-        return response.geturl(), _read_limited_html(response)
+        final_url = response.geturl()
+        body = _read_limited_html(response)
+    _record_iesdouyin_ttwid(jar)
+    return final_url, body
+
+
+def _fetch_douyin_video_ssr(video_id: str) -> str:
+    ttwid = _get_iesdouyin_ttwid(_USER_AGENT)
+    headers = {"User-Agent": _USER_AGENT}
+    if ttwid:
+        headers["Cookie"] = f"ttwid={ttwid}"
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(jar),
+        _PublicPageRedirect(_is_douyin_url),
+        urllib.request.HTTPSHandler(context=_SSL_CONTEXT),
+    )
+    target = f"https://www.iesdouyin.com/share/video/{video_id}/"
+    with opener.open(urllib.request.Request(target, headers=headers), timeout=15) as response:
+        body = _read_limited_html(response)
+    _record_iesdouyin_ttwid(jar)
+    return body
 
 
 def _matching_douyin_item(rows, video_id: str):
@@ -787,9 +858,99 @@ def _matching_douyin_item(rows, video_id: str):
     return None
 
 
+def _extract_douyin_router_item(
+    html: str, video_id: str
+) -> tuple[dict[str, Any] | None, bool]:
+    marker = re.search(r"(?:window\.)?_ROUTER_DATA\s*=\s*", html)
+    if not marker:
+        return None, False
+    try:
+        data, _ = json.JSONDecoder().raw_decode(html[marker.end():])
+    except ValueError:
+        return None, False
+    loaders = data.get("loaderData") if isinstance(data, dict) else None
+    filtered = False
+    for page in (loaders.values() if isinstance(loaders, dict) else ()):
+        if not isinstance(page, dict):
+            continue
+        for field in ("videoInfoRes", "noteInfoRes"):
+            info = page.get(field)
+            if not isinstance(info, dict):
+                continue
+            item = _matching_douyin_item(info.get("item_list"), video_id)
+            if item:
+                return item, False
+            if _matching_douyin_item(info.get("filter_list"), video_id):
+                filtered = True
+    return None, filtered
+
+
+def _is_douyin_captcha_html(html: str) -> bool:
+    return bool(html) and "_ROUTER_DATA" not in html and (
+        "验证码中间页" in html or "captcha" in html.lower()
+    )
+
+
+def _select_douyin_image_urls(image: dict[str, Any]) -> tuple[str | None, str | None]:
+    raw_urls: list[str] = []
+    for field in ("url_list", "download_url_list"):
+        values = image.get(field)
+        if not isinstance(values, list):
+            continue
+        for candidate in values:
+            text = str(candidate).strip()
+            if text.startswith(("http://", "https://")) and text not in raw_urls:
+                raw_urls.append(text)
+    if not raw_urls:
+        return None, None
+    clean = [u for u in raw_urls if "-water:" not in u and "watermark=1" not in u]
+    pool = clean or raw_urls
+    preferred = [
+        u
+        for u in pool
+        if Path(urllib.parse.urlparse(u).path).suffix.lstrip(".").lower()
+        in {"jpeg", "jpg", "png"}
+    ]
+    ordered = preferred + [u for u in pool if u not in preferred]
+    primary = ordered[0]
+    fallback = next((u for u in ordered[1:] if u != primary), None)
+    return primary, fallback
+
+
+def _extract_douyin_gallery_audio_url(
+    music: dict[str, Any], video: dict[str, Any], gallery: bool
+) -> str | None:
+    music_url = _first_http_url((music.get("play_url") or {}).get("url_list"))
+    if music_url or not gallery:
+        return music_url
+    play_addr = video.get("play_addr")
+    if not isinstance(play_addr, dict):
+        return None
+    audio_suffixes = (".mp3", ".m4a", ".aac", ".ogg", ".wav")
+    candidates: list[str] = []
+    uri = _text(play_addr.get("uri"))
+    if uri and uri.startswith(("http://", "https://")):
+        candidates.append(uri)
+    for raw in play_addr.get("url_list") or []:
+        text = _text(raw)
+        if not text or not text.startswith(("http://", "https://")):
+            continue
+        candidates.append(text)
+        embedded = _text(
+            (urllib.parse.parse_qs(urllib.parse.urlparse(text).query).get("video_id") or [None])[0]
+        )
+        if embedded and embedded.startswith(("http://", "https://")):
+            candidates.append(embedded)
+    for candidate in candidates:
+        if urllib.parse.urlparse(candidate).path.lower().endswith(audio_suffixes):
+            return candidate
+    return None
+
+
 def _resolve_douyin_share(
     url: str, cookie_header: str | None = None
 ) -> dict[str, Any]:
+    global _IESDOUYIN_TTWID
     page_url = url
     video_id = _douyin_video_id(url)
     html = ""
@@ -804,43 +965,67 @@ def _resolve_douyin_share(
         _, html = _fetch_public_page(
             f"https://www.iesdouyin.com/share/{route}/{video_id}/", _is_douyin_url, _USER_AGENT
         )
-    item = None
-    marker = re.search(r"(?:window\.)?_ROUTER_DATA\s*=\s*", html)
-    if marker:
-        try:
-            data, _ = json.JSONDecoder().raw_decode(html[marker.end():])
-        except ValueError:
-            data = {}
-        loaders = data.get("loaderData") if isinstance(data, dict) else None
-        for page in (loaders.values() if isinstance(loaders, dict) else ()):
-            for field in ("videoInfoRes", "noteInfoRes"):
-                info = page.get(field) if isinstance(page, dict) else None
-                rows = info.get("item_list") if isinstance(info, dict) else None
-                item = _matching_douyin_item(rows, video_id)
-                if item:
-                    break
-            if item:
-                break
-    if item is None:
+    item, router_filtered = _extract_douyin_router_item(html, video_id)
+    slidesinfo_filtered = False
+    captcha_blocked = False
+    if item is None and not router_filtered:
         # The public share page can be a client-rendered shell. Its public
-        # JSON feed also serves normal videos; only accept the requested post.
-        params = {"aweme_ids": f"[{video_id}]"}
+        # JSON feed serves normal videos and multi-slide notes; when the
+        # request_source=200 query returns filter_list reason=8 on single-image
+        # graphic notes, retrying without request_source using Douyin's mobile
+        # client parameters returns the full aweme_details payload directly.
+        primary_params = {"aweme_ids": f"[{video_id}]"}
         if route == "slides":
-            params["request_source"] = "200"
-        query = urllib.parse.urlencode(params)
-        _, body = _fetch_public_page(
-            f"https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?{query}",
-            _is_douyin_url, _USER_AGENT,
-        )
+            primary_params["request_source"] = "200"
+        retry_params = {
+            "aweme_ids": f"[{video_id}]",
+            "aid": "1128",
+            "version_name": "23.5.0",
+            "device_platform": "android",
+            "os_version": "2333",
+        }
+        for params in (primary_params, retry_params):
+            query = urllib.parse.urlencode(params)
+            try:
+                _, body = _fetch_public_page(
+                    f"https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?{query}",
+                    _is_douyin_url,
+                    _USER_AGENT,
+                )
+                data = json.loads(body)
+            except (RuntimeError, ValueError, OSError):
+                data = None
+            if isinstance(data, dict) and data.get("status_code") == 0:
+                if _matching_douyin_item(data.get("filter_list"), video_id):
+                    slidesinfo_filtered = True
+                else:
+                    item = _matching_douyin_item(data.get("aweme_details"), video_id)
+                    if item:
+                        slidesinfo_filtered = False
+                        break
+    if item is None and not router_filtered:
+        # Single-image / graphic notes often receive filter_list reason=8 from
+        # slidesinfo even while public; /share/video/<id>/ with an anonymous
+        # iesdouyin ttwid cookie serves full SSR _ROUTER_DATA for both notes
+        # and videos (and reports terminal filter_list for deleted posts).
         try:
-            data = json.loads(body)
-        except ValueError:
-            data = None
-        if isinstance(data, dict) and data.get("status_code") == 0:
-            if _matching_douyin_item(data.get("filter_list"), video_id):
-                raise _PublicPostUnavailable("抖音未公开返回该作品。")
-            item = _matching_douyin_item(data.get("aweme_details"), video_id)
+            ssr_html = _fetch_douyin_video_ssr(video_id)
+        except (RuntimeError, OSError):
+            ssr_html = ""
+        if ssr_html:
+            item, ssr_filtered = _extract_douyin_router_item(ssr_html, video_id)
+            if ssr_filtered:
+                router_filtered = True
+            elif item is None and _is_douyin_captcha_html(ssr_html):
+                _IESDOUYIN_TTWID = None
+                captcha_blocked = True
     if not item:
+        if router_filtered:
+            raise _PublicPostUnavailable("抖音未公开返回该作品。")
+        if captcha_blocked:
+            raise RuntimeError("抖音当前触发安全验证，请稍等片刻后重试")
+        if slidesinfo_filtered:
+            raise _PublicPostUnavailable("抖音未公开返回该作品。")
         raise RuntimeError("抖音公开分享页未提供该作品，可检查链接或在原站确认可见性")
 
     status = item.get("status") or {}
@@ -988,11 +1173,7 @@ def _resolve_douyin_share(
             )
 
     music = item.get("music") if isinstance(item.get("music"), dict) else {}
-    music_url = _first_http_url((music.get("play_url") or {}).get("url_list"))
-    if not music_url and gallery:
-        candidate_audio = _first_http_url((video.get("play_addr") or {}).get("url_list"))
-        if candidate_audio and urllib.parse.urlparse(candidate_audio).path.lower().endswith((".mp3", ".m4a", ".aac")):
-            music_url = candidate_audio
+    music_url = _extract_douyin_gallery_audio_url(music, video, gallery)
     if music_url:
         audio_ext = Path(urllib.parse.urlparse(music_url).path).suffix.lstrip(".").lower()
         if audio_ext not in _AUDIO_EXTENSIONS:
@@ -1015,16 +1196,14 @@ def _resolve_douyin_share(
     cover_url = _first_http_url((video.get("origin_cover") or {}).get("url_list")) or _first_http_url(
         (video.get("cover") or {}).get("url_list")
     )
-    image_sources: list[tuple[str, str]] = []
+    image_sources: list[tuple[str, str, str | None]] = []
     if cover_url and not gallery and specs:
-        image_sources.append(("cover", cover_url))
+        image_sources.append(("cover", cover_url, None))
     for index, image in enumerate(images, start=1):
-        image_url = _first_http_url(
-            image.get("url_list") or image.get("download_url_list")
-        )
+        image_url, image_fallback = _select_douyin_image_urls(image)
         if image_url:
             cover_url = cover_url or image_url
-            image_sources.append((str(index), image_url))
+            image_sources.append((str(index), image_url, image_fallback))
         img_video = image.get("video")
         if isinstance(img_video, dict):
             live_url, live_fb = _clean_play_urls(img_video.get("play_addr"))
@@ -1039,7 +1218,7 @@ def _resolve_douyin_share(
                 options.append(
                     _option(live_id, "video", f"实况视频 {index} · 无水印 MP4", "mp4")
                 )
-    for label, image_url in image_sources:
+    for label, image_url, image_fallback in image_sources:
         extension = (
             Path(urllib.parse.urlparse(image_url).path).suffix.lstrip(".").lower()
         )
@@ -1049,6 +1228,7 @@ def _resolve_douyin_share(
         specs[option_id] = {
             "kind": "image",
             "direct_url": image_url,
+            "fallback_url": image_fallback,
             "extension": extension,
         }
         options.append(
@@ -1131,6 +1311,7 @@ def resolve(argument: str) -> str:
         if post:
             return json.dumps(post, ensure_ascii=False)
     douyin_cookie = _clean_douyin_cookie(request.get("douyin_cookie"), url)
+    douyin_share_error: str | None = None
     if _is_douyin_url(url):
         try:
             return json.dumps(
@@ -1138,8 +1319,8 @@ def resolve(argument: str) -> str:
             )
         except _PublicPostUnavailable:
             raise
-        except (RuntimeError, ValueError, OSError):
-            pass
+        except (RuntimeError, ValueError, OSError) as error:
+            douyin_share_error = str(error)
 
     url = _normalize_bilibili_url(url)
     bilibili_cookie = _clean_bilibili_cookie(request.get("bilibili_cookie"), url)
@@ -1156,6 +1337,8 @@ def resolve(argument: str) -> str:
             with yt_dlp.YoutubeDL(_base_options(cookie_file)) as ydl:
                 raw = ydl.extract_info(url, download=False)
     except Exception as error:
+        if douyin_share_error and "安全验证" in douyin_share_error:
+            raise RuntimeError(douyin_share_error) from error
         raise RuntimeError(_friendly_ytdlp_error(error)) from error
     if not raw:
         raise RuntimeError("本地解析器没有返回媒体信息")
@@ -1645,7 +1828,9 @@ def version(_: str) -> str:
 
 
 def clear_session(_: str) -> str:
+    global _IESDOUYIN_TTWID
     _CACHE.clear()
+    _IESDOUYIN_TTWID = None
     for path in Path(tempfile.gettempdir()).glob("langbai-bilibili-*.txt"):
         with contextlib.suppress(OSError):
             path.unlink()

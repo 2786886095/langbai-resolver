@@ -96,9 +96,161 @@ class PublicBridgeTests(unittest.TestCase):
 
     def test_api_cannot_supply_related_post(self):
         payload = {"status_code": 0, "aweme_details": [{"aweme_id": "wrong"}]}
-        with patch.object(bridge, "_fetch_public_page", side_effect=[(self.source, ""), ("api", json.dumps(payload))]):
+        with patch.object(
+            bridge,
+            "_fetch_public_page",
+            side_effect=[(self.source, ""), ("api1", json.dumps(payload)), ("api2", json.dumps(payload))],
+        ), patch.object(bridge, "_fetch_douyin_video_ssr", return_value="<html></html>"):
             with self.assertRaisesRegex(RuntimeError, "未提供该作品"):
                 bridge._resolve_douyin_share(self.source)
+
+    def test_douyin_note_recovers_via_slidesinfo_mobile_params_when_reason_8(self):
+        webp_url = "https://p26-sign.douyinpic.com/tos/img~tplv-dy-lqen-new:1440:1920:q80.webp"
+        jpeg_url = "https://p26-sign.douyinpic.com/tos/img~tplv-dy-lqen-new:1440:1920:q80.jpeg"
+        water_url = "https://p26-sign.douyinpic.com/tos/img~tplv-dy-lqen-new-water:1440:1920:q80.jpeg"
+        bgm_url = "https://sf11-cdn-tos.douyinstatic.com/obj/ies-music/7381756789089372965.mp3"
+        short = "https://v.douyin.com/Z2cjHgzgR34/"
+        note_page = f"https://www.iesdouyin.com/share/note/{self.uid}/?from_ssr=1"
+        filtered_payload = {
+            "status_code": 0,
+            "aweme_details": None,
+            "filter_list": [{"aweme_id": self.uid, "reason": 8}],
+        }
+        ok_payload = {
+            "status_code": 0,
+            "filter_list": [],
+            "aweme_details": [
+                {
+                    "aweme_id": self.uid,
+                    "aweme_type": 68,
+                    "desc": "单图图文作品",
+                    "author": {"nickname": "说 猎哪了"},
+                    "images": [
+                        {
+                            "url_list": [webp_url, jpeg_url],
+                            "download_url_list": [water_url],
+                        }
+                    ],
+                    "music": {"title": "原声音乐", "play_url": {"url_list": [bgm_url]}},
+                }
+            ],
+        }
+        with patch.object(
+            bridge,
+            "_fetch_public_page",
+            side_effect=[
+                (note_page, "<html></html>"),
+                ("feed1", json.dumps(filtered_payload)),
+                ("feed2", json.dumps(ok_payload)),
+            ],
+        ) as fetch, patch.object(
+            bridge, "_fetch_douyin_video_ssr", side_effect=AssertionError("should not need SSR")
+        ):
+            result = json.loads(bridge.resolve(json.dumps({"url": short})))
+        self.assertIn("aid=1128", fetch.call_args.args[0])
+        self.assertNotIn("request_source=200", fetch.call_args.args[0])
+        self.assertEqual(result["title"], "单图图文作品")
+        self.assertEqual(result["creator"], "说 猎哪了")
+        specs = bridge._CACHE[result["media_id"]]["specs"]
+        self.assertEqual(specs["image:1"]["direct_url"], jpeg_url)
+        self.assertEqual(specs["image:1"]["fallback_url"], webp_url)
+        self.assertEqual(specs["audio:douyin-music"]["direct_url"], bgm_url)
+
+    def test_douyin_note_falls_back_to_video_ssr_when_slidesinfo_returns_reason_8(self):
+        webp_url = "https://p26-sign.douyinpic.com/tos/img~tplv-dy-lqen-new:1440:1920:q80.webp"
+        jpeg_url = "https://p26-sign.douyinpic.com/tos/img~tplv-dy-lqen-new:1440:1920:q80.jpeg"
+        water_url = "https://p26-sign.douyinpic.com/tos/img~tplv-dy-lqen-new-water:1440:1920:q80.jpeg"
+        bgm_url = "https://sf11-cdn-tos.douyinstatic.com/obj/ies-music/7381756789089372965.mp3"
+        ssr_router = {
+            "loaderData": {
+                "video_(id)/page": {
+                    "videoInfoRes": {
+                        "item_list": [
+                            {
+                                "aweme_id": self.uid,
+                                "aweme_type": 2,
+                                "desc": "单图图文作品",
+                                "author": {"nickname": "测试作者"},
+                                "images": [
+                                    {
+                                        "url_list": [webp_url, jpeg_url],
+                                        "download_url_list": [water_url],
+                                    }
+                                ],
+                                "music": {"title": "原声音乐"},
+                                "video": {
+                                    "play_addr": {
+                                        "uri": bgm_url,
+                                        "url_list": [
+                                            f"https://aweme.snssdk.com/aweme/v1/playwm/?video_id={bgm_url}&ratio=720p"
+                                        ],
+                                    }
+                                },
+                            }
+                        ],
+                        "filter_list": [],
+                    }
+                }
+            }
+        }
+        ssr_html = "<script>window._ROUTER_DATA=" + json.dumps(ssr_router) + "</script>"
+        short = "https://v.douyin.com/Z2cjHgzgR34/"
+        note_page = f"https://www.iesdouyin.com/share/note/{self.uid}/?from_ssr=1"
+        slidesinfo_payload = {
+            "status_code": 0,
+            "aweme_details": None,
+            "filter_list": [{"aweme_id": self.uid, "reason": 8}],
+        }
+        with patch.object(
+            bridge,
+            "_fetch_public_page",
+            side_effect=[
+                (note_page, "<html></html>"),
+                ("feed1", json.dumps(slidesinfo_payload)),
+                ("feed2", json.dumps(slidesinfo_payload)),
+            ],
+        ), patch.object(bridge, "_fetch_douyin_video_ssr", return_value=ssr_html) as ssr_fetch:
+            result = json.loads(bridge.resolve(json.dumps({"url": short})))
+        ssr_fetch.assert_called_once_with(self.uid)
+        self.assertEqual(result["title"], "单图图文作品")
+        self.assertEqual(result["creator"], "测试作者")
+        self.assertEqual(result["source_url"], self.source)
+        specs = bridge._CACHE[result["media_id"]]["specs"]
+        self.assertEqual(specs["image:1"]["direct_url"], jpeg_url)
+        self.assertEqual(specs["image:1"]["fallback_url"], webp_url)
+        self.assertEqual(specs["audio:douyin-music"]["direct_url"], bgm_url)
+        self.assertEqual(sorted(o["kind"] for o in result["options"]), ["audio", "image"])
+
+    def test_douyin_ssr_filter_list_terminates_without_ytdlp(self):
+        ssr_router = {
+            "loaderData": {
+                "video_(id)/page": {
+                    "videoInfoRes": {
+                        "item_list": [],
+                        "filter_list": [{"aweme_id": self.uid, "filter_reason": "SYSTEM_ITEM_NOT_EXIST"}],
+                    }
+                }
+            }
+        }
+        ssr_html = "<script>window._ROUTER_DATA=" + json.dumps(ssr_router) + "</script>"
+        slidesinfo_payload = {
+            "status_code": 0,
+            "aweme_details": None,
+            "filter_list": [{"aweme_id": self.uid, "reason": 8}],
+        }
+        with patch.object(
+            bridge,
+            "_fetch_public_page",
+            side_effect=[
+                (self.source, "<html></html>"),
+                ("feed1", json.dumps(slidesinfo_payload)),
+                ("feed2", json.dumps(slidesinfo_payload)),
+            ],
+        ), patch.object(bridge, "_fetch_douyin_video_ssr", return_value=ssr_html), patch.object(
+            bridge.yt_dlp, "YoutubeDL", side_effect=AssertionError
+        ):
+            with self.assertRaisesRegex(RuntimeError, "未公开返回"):
+                bridge.resolve(json.dumps({"url": self.source}))
 
     def test_x_photo_becomes_download_spec_not_just_a_thumbnail(self):
         tweet = {

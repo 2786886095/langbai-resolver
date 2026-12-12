@@ -106,9 +106,9 @@ class Settings:
     instance_id: str = ""
     jamendo_client_id: str | None = None
     audius_api_key: str | None = None
-    update_version: str = "1.2.1"
+    update_version: str = "1.2.2"
     update_notes: str = (
-        "1.2.1：优化 iOS IPA 巨魔/签名工具永久安装兼容性（瘦身 11 MB、条目减少 88%、统一 thin arm64 与 ad-hoc 签名）；设置、关于及更新弹窗新增直达 GitHub 下载安装包入口。"
+        "1.2.2：修复抖音单图/图文作品解析误报“抖音未公开返回该作品”的问题（iOS / Windows / Android 全端同步修复），优先提取高清无水印 JPEG 原图与原声音乐 MP3，并增强 iOS 图片保存到系统相册的格式兼容。"
     )
     update_windows_url: str = ""
     update_windows_sha256: str = ""
@@ -194,10 +194,10 @@ class Settings:
             or secrets.token_hex(8),
             jamendo_client_id=os.getenv("JAMENDO_CLIENT_ID", "").strip() or None,
             audius_api_key=os.getenv("AUDIUS_API_KEY", "").strip() or None,
-            update_version=os.getenv("LANGBAI_UPDATE_VERSION", "1.2.1").strip(),
+            update_version=os.getenv("LANGBAI_UPDATE_VERSION", "1.2.2").strip(),
             update_notes=os.getenv(
                 "LANGBAI_UPDATE_NOTES",
-                "1.2.1：优化 iOS IPA 巨魔/签名工具永久安装兼容性（瘦身 11 MB、条目减少 88%、统一 thin arm64 与 ad-hoc 签名）；设置、关于及更新弹窗新增直达 GitHub 下载安装包入口。",
+                "1.2.2：修复抖音单图/图文作品解析误报“抖音未公开返回该作品”的问题（iOS / Windows / Android 全端同步修复），优先提取高清无水印 JPEG 原图与原声音乐 MP3，并增强 iOS 图片保存到系统相册的格式兼容。",
             ).strip(),
             update_windows_url=os.getenv("LANGBAI_UPDATE_WINDOWS_URL", "").strip(),
             update_windows_sha256=os.getenv(
