@@ -33,6 +33,10 @@ android_mapping = _load(
     "verify_android_r8_mapping",
     ROOT / "scripts" / "verify_android_r8_mapping.py",
 )
+ios_ipa_verifier = _load(
+    "verify_ios_ipa",
+    ROOT / "scripts" / "verify_ios_ipa.py",
+)
 
 
 class AndroidMappingTests(unittest.TestCase):
@@ -241,6 +245,65 @@ class WorkflowTests(unittest.TestCase):
             r"\s+python -m pip install [^\n]+ -r requirements-dev\.lock\n"
             r"\s+python -m pytest tests -q",
         )
+
+
+class IosIpaVerifierTests(unittest.TestCase):
+    @staticmethod
+    def _macho_arm64(*, signed: bool) -> bytes:
+        import struct
+
+        cmds = struct.pack("<IIII", 0x1D, 16, 0, 0) if signed else b""
+        header = struct.pack(
+            "<IIIIIIII",
+            0xFEEDFACF,
+            0x0100000C,
+            0,
+            2,
+            1 if signed else 0,
+            len(cmds),
+            0,
+            0,
+        )
+        return header + cmds
+
+    def test_verify_ipa_accepts_signed_thin_ipa_and_rejects_unsigned(self) -> None:
+        import plistlib
+        import zipfile
+
+        plist_bytes = plistlib.dumps(
+            {
+                "CFBundleExecutable": "Runner",
+                "CFBundleShortVersionString": "1.2.0",
+            },
+            fmt=plistlib.FMT_BINARY,
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            good_ipa = Path(temp) / "good.ipa"
+            with zipfile.ZipFile(good_ipa, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("Payload/Runner.app/Info.plist", plist_bytes)
+                zf.writestr("Payload/Runner.app/Runner", self._macho_arm64(signed=True))
+                zf.writestr("Payload/Runner.app/app/resolver_bridge.py", "def resolve(): pass\n")
+                zf.writestr("Payload/Runner.app/python/lib/python314.zip", b"PK\x05\x06" + b"\x00" * 18)
+                zf.writestr("Payload/Runner.app/python/lib/python3.14/os.py", "")
+                zf.writestr("Payload/Runner.app/app_packages/yt_dlp.zip", b"PK\x05\x06" + b"\x00" * 18)
+                zf.writestr("Payload/Runner.app/app_packages/yt_dlp.pth", "yt_dlp.zip\n")
+                zf.writestr("Payload/Runner.app/app_packages/certifi/cacert.pem", "pem\n")
+            summary = ios_ipa_verifier.verify_ipa(good_ipa)
+            self.assertEqual(summary["macho_count"], 1)
+            self.assertEqual(summary["version"], "1.2.0")
+
+            bad_ipa = Path(temp) / "unsigned.ipa"
+            with zipfile.ZipFile(bad_ipa, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("Payload/Runner.app/Info.plist", plist_bytes)
+                zf.writestr("Payload/Runner.app/Runner", self._macho_arm64(signed=False))
+                zf.writestr("Payload/Runner.app/app/resolver_bridge.py", "def resolve(): pass\n")
+                zf.writestr("Payload/Runner.app/python/lib/python314.zip", b"PK\x05\x06" + b"\x00" * 18)
+                zf.writestr("Payload/Runner.app/python/lib/python3.14/os.py", "")
+                zf.writestr("Payload/Runner.app/app_packages/yt_dlp.zip", b"PK\x05\x06" + b"\x00" * 18)
+                zf.writestr("Payload/Runner.app/app_packages/yt_dlp.pth", "yt_dlp.zip\n")
+                zf.writestr("Payload/Runner.app/app_packages/certifi/cacert.pem", "pem\n")
+            with self.assertRaisesRegex(ValueError, "LC_CODE_SIGNATURE"):
+                ios_ipa_verifier.verify_ipa(bad_ipa)
 
 
 if __name__ == "__main__":

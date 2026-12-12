@@ -92,6 +92,14 @@ static NSString *const LBPythonErrorDomain = @"com.langbai.resolver.python";
         }
 
         PyObject *sysPath = PySys_GetObject("path");
+        NSString *ytDlpZipPath = [packagesPath stringByAppendingPathComponent:@"yt_dlp.zip"];
+        if (sysPath && [[NSFileManager defaultManager] fileExistsAtPath:ytDlpZipPath]) {
+            PyObject *ytZip = PyUnicode_FromString([ytDlpZipPath UTF8String]);
+            if (ytZip) {
+                PyList_Insert(sysPath, 0, ytZip);
+                Py_DECREF(ytZip);
+            }
+        }
         PyObject *app = PyUnicode_FromString([appPath UTF8String]);
         if (!sysPath || !app || PyList_Insert(sysPath, 0, app) != 0) {
             Py_XDECREF(app);

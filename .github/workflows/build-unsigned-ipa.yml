@@ -7,6 +7,8 @@ on:
     paths:
       - "client/**"
       - "scripts/prepare_ios_local_parser.sh"
+      - "scripts/package_ios_ipa.sh"
+      - "scripts/verify_ios_ipa.py"
       - "scripts/read_project_version.py"
       - ".github/workflows/build-unsigned-ipa.yml"
 
@@ -52,10 +54,8 @@ jobs:
           flutter build ios --release --no-codesign --build-name "$APP_VERSION" --build-number "$APP_BUILD_NUMBER" --dart-define="APP_VERSION=$APP_VERSION" --dart-define="UPDATE_MANIFEST_URL=$UPDATE_MANIFEST_URL"
       - name: Package unsigned IPA
         run: |
-          mkdir -p build/ipa/Payload
-          cp -R build/ios/iphoneos/Runner.app build/ipa/Payload/
-          cd build/ipa
-          ditto -c -k --sequesterRsrc --keepParent Payload langbai-resolver-unsigned.ipa
+          bash ../scripts/package_ios_ipa.sh build/ios/iphoneos/Runner.app build/ipa/langbai-resolver-unsigned.ipa
+          python3 ../scripts/verify_ios_ipa.py --ipa build/ipa/langbai-resolver-unsigned.ipa
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: langbai-resolver-unsigned-ipa
