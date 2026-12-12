@@ -71,4 +71,53 @@ void main() {
     await tester.pump();
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('iOS update dialog provides direct GitHub releases download action', (
+    tester,
+  ) async {
+    var opened = false;
+    const release = UpdatePlatformRelease(
+      url: 'https://github.com/2786886095/langbai-resolver/releases/download/v1.2.1/langbai-resolver-iOS.ipa',
+      sha256:
+          'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      sizeBytes: 26398287,
+    );
+    final result = UpdateCheckResult(
+      manifest: const UpdateManifest(
+        version: '1.2.1',
+        notes: '优化 iOS IPA 巨魔安装兼容性。',
+        publishedAt: '2026-12-12T00:00:00Z',
+        platforms: {'ios': release},
+      ),
+      platform: 'ios',
+      release: release,
+      hasUpdate: true,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: LangbaiTheme.light(),
+        home: Scaffold(
+          body: UpdateAvailableDialog(
+            result: result,
+            onDismiss: () {},
+            onOpenReleases: () => opened = true,
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('前往 GitHub 下载安装包'), findsOneWidget);
+    expect(
+      githubReleasePageUri('1.2.1').toString(),
+      'https://github.com/2786886095/langbai-resolver/releases/tag/v1.2.1',
+    );
+    expect(
+      githubReleasePageUri().toString(),
+      'https://github.com/2786886095/langbai-resolver/releases/latest',
+    );
+    await tester.tap(find.text('前往 GitHub 下载安装包'));
+    await tester.pump();
+    expect(opened, isTrue);
+  });
 }

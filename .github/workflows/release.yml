@@ -316,7 +316,7 @@ jobs:
           python scripts/create_update_manifest.py
           --version "$RELEASE_VERSION"
           --repository "$GITHUB_REPOSITORY"
-          --notes "1.2.0：全面重构抖音/快手/小红书/B站/TikTok/X等多平台无水印解析与多清晰度提取；升级 yt-dlp 2026.12.6 与 curl_cffi；修复中文安装路径证书读取失败、快手 1080p HLS 封装与 TUN 代理断连；新增图集一键批量保存与可选站点 Cookie 导入。"
+          --notes "1.2.1：彻底优化 iOS IPA 巨魔商店/签名工具永久安装兼容性（瘦身至 25 MB、文件条目锐减 88%、全量 thin arm64 与统一 ad-hoc 签名、标准 ZIP）；应用内设置、关于及更新弹窗新增一键直达 GitHub Releases 下载安装包入口。"
           --assets release-assets
           --output release-assets/update-manifest.json
       - name: Publish GitHub Release
