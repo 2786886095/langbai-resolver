@@ -237,10 +237,8 @@ jobs:
           pod install
           cd ..
           flutter build ios --release --no-codesign --build-name "$RELEASE_BUILD_NAME" --build-number "$RELEASE_BUILD_NUMBER" --dart-define="APP_VERSION=$RELEASE_VERSION" --dart-define="UPDATE_MANIFEST_URL=$UPDATE_MANIFEST_URL"
-          mkdir -p build/ipa/Payload
-          cp -R build/ios/iphoneos/Runner.app build/ipa/Payload/
-          cd build/ipa
-          ditto -c -k --sequesterRsrc --keepParent Payload langbai-resolver-iOS.ipa
+          bash ../scripts/package_ios_ipa.sh build/ios/iphoneos/Runner.app build/ipa/langbai-resolver-iOS.ipa
+          python3 ../scripts/verify_ios_ipa.py --ipa build/ipa/langbai-resolver-iOS.ipa
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-ios
