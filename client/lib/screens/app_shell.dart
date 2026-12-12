@@ -31,6 +31,18 @@ const _defaultShellApiUrl = String.fromEnvironment(
   defaultValue: 'http://127.0.0.1:8787',
 );
 
+const githubRepoUrl = 'https://github.com/2786886095/langbai-resolver';
+const githubReleasesLatestUrl =
+    'https://github.com/2786886095/langbai-resolver/releases/latest';
+
+Uri githubReleasePageUri([String? version]) {
+  final clean = (version ?? '').trim().replaceFirst(RegExp(r'^[vV]'), '');
+  if (clean.isEmpty) {
+    return Uri.parse(githubReleasesLatestUrl);
+  }
+  return Uri.parse('$githubRepoUrl/releases/tag/v$clean');
+}
+
 class AppShell extends StatefulWidget {
   const AppShell({
     super.key,
@@ -468,6 +480,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _openGithubReleases([String? version]) async {
+    await launchUrl(
+      githubReleasePageUri(version),
+      mode: LaunchMode.externalApplication,
+    );
+  }
+
   Future<void> _showUpdateDialog(UpdateCheckResult result) async {
     final release = result.release;
     final hasDownload = release != null && release.url.isNotEmpty;
@@ -478,6 +497,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       builder: (dialogContext) => UpdateAvailableDialog(
         result: result,
         onDismiss: () => Navigator.pop(dialogContext),
+        onOpenReleases: () {
+          Navigator.pop(dialogContext);
+          _openGithubReleases(result.manifest.version);
+        },
         onInstall: canInstall
             ? () {
                 Navigator.pop(dialogContext);
@@ -945,15 +968,29 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                     ),
                     Align(
                       alignment: Alignment.centerLeft,
-                      child: OutlinedButton.icon(
-                        onPressed: _checkingForUpdate
-                            ? null
-                            : () {
-                                Navigator.pop(dialogContext);
-                                _checkForUpdates(announceLatest: true);
-                              },
-                        icon: const Icon(Icons.refresh_rounded),
-                        label: const Text('立即检查更新'),
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: _checkingForUpdate
+                                ? null
+                                : () {
+                                    Navigator.pop(dialogContext);
+                                    _checkForUpdates(announceLatest: true);
+                                  },
+                            icon: const Icon(Icons.refresh_rounded),
+                            label: const Text('立即检查更新'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: () {
+                              Navigator.pop(dialogContext);
+                              _openGithubReleases();
+                            },
+                            icon: const Icon(Icons.open_in_new_rounded),
+                            label: const Text('前往 GitHub 下载安装包'),
+                          ),
+                        ],
                       ),
                     ),
                     const SizedBox(height: 12),
@@ -1002,13 +1039,24 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         const SizedBox(height: 10),
         Align(
           alignment: Alignment.centerLeft,
-          child: TextButton.icon(
-            onPressed: () => launchUrl(
-              Uri.parse('https://github.com/2786886095/langbai-resolver'),
-              mode: LaunchMode.externalApplication,
-            ),
-            icon: const Icon(Icons.code_rounded),
-            label: const Text('GitHub · langbai-resolver'),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              TextButton.icon(
+                onPressed: () => _openGithubReleases(),
+                icon: const Icon(Icons.download_for_offline_outlined),
+                label: const Text('前往 GitHub 下载安装包'),
+              ),
+              TextButton.icon(
+                onPressed: () => launchUrl(
+                  Uri.parse(githubRepoUrl),
+                  mode: LaunchMode.externalApplication,
+                ),
+                icon: const Icon(Icons.code_rounded),
+                label: const Text('GitHub · langbai-resolver'),
+              ),
+            ],
           ),
         ),
       ],
@@ -1156,11 +1204,13 @@ class UpdateAvailableDialog extends StatelessWidget {
     required this.result,
     required this.onDismiss,
     this.onInstall,
+    this.onOpenReleases,
   });
 
   final UpdateCheckResult result;
   final VoidCallback onDismiss;
   final VoidCallback? onInstall;
+  final VoidCallback? onOpenReleases;
 
   @override
   Widget build(BuildContext context) {
@@ -1195,9 +1245,9 @@ class UpdateAvailableDialog extends StatelessWidget {
                       : isAndroid
                           ? 'APK 会在应用内下载并校验，随后打开 Android 系统安装确认。'
                           : isIos
-                              ? 'iOS 不允许应用直接安装下载的 IPA，请通过 App Store、TestFlight 或原签名渠道更新。'
+                              ? 'iOS 不允许应用内直接安装 IPA，点击下方按钮可直达 GitHub 发布页下载最新安装包。'
                               : '将打开当前平台的安装包或发布页面。')
-                  : '已检测到新版本，但当前平台的安装包尚未发布。',
+                  : '已检测到新版本，可前往 GitHub 发布页查看并下载安装包。',
               style: TextStyle(color: context.palette.textMuted, fontSize: 12),
             ),
           ],
@@ -1206,8 +1256,20 @@ class UpdateAvailableDialog extends StatelessWidget {
       actions: [
         TextButton(
           onPressed: onDismiss,
-          child: Text(onInstall == null ? '知道了' : '稍后'),
+          child: Text(onInstall == null && onOpenReleases == null ? '知道了' : '稍后'),
         ),
+        if (onOpenReleases != null && onInstall != null)
+          OutlinedButton.icon(
+            onPressed: onOpenReleases,
+            icon: const Icon(Icons.open_in_new_rounded),
+            label: const Text('GitHub 下载页'),
+          ),
+        if (onOpenReleases != null && onInstall == null)
+          FilledButton.icon(
+            onPressed: onOpenReleases,
+            icon: const Icon(Icons.open_in_new_rounded),
+            label: const Text('前往 GitHub 下载安装包'),
+          ),
         if (onInstall != null)
           FilledButton.icon(
             onPressed: onInstall,
